@@ -20,6 +20,7 @@ import {
   SHIP_ORDER,
   TECH_DEFS,
   TECH_ORDER,
+  UNIVERSE_SPEEDS,
 } from "../shared/ogame_catalog";
 import type {
   BuildingId,
@@ -1786,7 +1787,7 @@ export default function App() {
                   </select>
 
                   <div className="speed-group" title="Velocidade do Universo">
-                    {[10, 60, 300].map((spd) => (
+                    {UNIVERSE_SPEEDS.map((spd) => (
                       <button
                         key={spd}
                         type="button"

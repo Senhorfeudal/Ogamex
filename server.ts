@@ -291,7 +291,7 @@ export async function startServer(customPort?: number) {
           return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status);
         }
         const speed = Number(parsed.data.speed);
-        universeStore.setUniverseSpeed(Number.isFinite(speed) ? speed : 60);
+        universeStore.setUniverseSpeed(speed);
         const snapshot = universeStore.getSnapshot(id.cookieId);
         return jsonResponse(
           request,

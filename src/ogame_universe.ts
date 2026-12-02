@@ -10,6 +10,7 @@ import {
   computeFlightMetrics,
   computePlanetRates,
   DARK_MARKET_ITEMS,
+  DEFAULT_UNIVERSE_SPEED,
   DEFENSE_DEFS,
   DEFENSE_ORDER,
   formatCoords,
@@ -18,6 +19,7 @@ import {
   getResearchDurationMs,
   getTechUpgradeCost,
   getUnitBuildDurationMs,
+  normalizeUniverseSpeed,
   SHIP_DEFS,
   SHIP_ORDER,
   TECH_DEFS,
@@ -284,7 +286,7 @@ export class OgameUniverseStore {
 
     return {
       version: 1,
-      universeSpeed: 60,
+      universeSpeed: DEFAULT_UNIVERSE_SPEED,
       players,
       planets,
       debris,
@@ -1304,9 +1306,12 @@ export class OgameUniverseStore {
     return { ok: true };
   }
 
+  /**
+   * Define a Velocidade do Universo. Valores fora da lista suportada caem para
+   * o padrão (60x). A mudança é persistida junto com o restante do estado.
+   */
   setUniverseSpeed(speed: number): { ok: true; speed: number } {
-    const allowed = [10, 60, 300];
-    const clean = allowed.includes(speed) ? speed : 60;
+    const clean = normalizeUniverseSpeed(speed);
     this.advanceUniverse(Date.now());
     this.state.universeSpeed = clean;
     this.schedulePersist();

@@ -225,3 +225,19 @@ test("shipyard jobs run in order and catch up after time skips", () => {
     cleanup();
   }
 });
+
+test("universe speed only accepts supported values", () => {
+  const { store, cleanup } = makeStore();
+  try {
+    const player = store.ensurePlayer("player_speed");
+
+    assert.equal(store.setUniverseSpeed(300).speed, 300);
+    assert.equal(store.getSnapshot(player.id).universeSpeed, 300);
+
+    assert.equal(store.setUniverseSpeed(999).speed, 60);
+    assert.equal(store.setUniverseSpeed(Number.NaN).speed, 60);
+    assert.equal(store.setUniverseSpeed(0).speed, 60);
+  } finally {
+    cleanup();
+  }
+});

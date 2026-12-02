@@ -12,6 +12,22 @@ import type {
   TechId,
 } from "../types";
 
+/**
+ * Velocidade do Universo ("Speed"): multiplicador global do servidor escolhido
+ * entre valores fixos. Acelera a produção e encurta construções, pesquisas e
+ * viagens. Alterar o valor só afeta ações iniciadas depois da mudança; filas e
+ * timers já em andamento mantêm suas datas originais.
+ */
+export const UNIVERSE_SPEEDS = [10, 60, 300] as const;
+export const DEFAULT_UNIVERSE_SPEED = 60;
+export type UniverseSpeed = (typeof UNIVERSE_SPEEDS)[number];
+
+export function normalizeUniverseSpeed(speed: number): number {
+  return (UNIVERSE_SPEEDS as readonly number[]).includes(speed)
+    ? speed
+    : DEFAULT_UNIVERSE_SPEED;
+}
+
 export interface CostRequirement {
   buildings?: Partial<Record<BuildingId, number>>;
   techs?: Partial<Record<TechId, number>>;
