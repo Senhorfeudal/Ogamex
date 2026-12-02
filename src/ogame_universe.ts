@@ -3,6 +3,7 @@ import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import url from "node:url";
 import {
   BUILDING_DEFS,
   BUILDING_ORDER,
@@ -48,6 +49,12 @@ import type {
 const MAX_GALAXIES = 1;
 const MAX_SYSTEMS = 5;
 const SLOTS_PER_SYSTEM = 15;
+
+// Persist next to the project (data/ is gitignored) so an offline game keeps
+// its progress and universe speed across restarts. Override with
+// WORLD_STATE_PATH when a different location is needed.
+const MODULE_DIR = path.dirname(url.fileURLToPath(import.meta.url));
+const DEFAULT_WORLD_STATE_PATH = path.join(MODULE_DIR, "..", "data", "universe.json");
 
 function emptyBuildings(): Record<BuildingId, number> {
   const out = {} as Record<BuildingId, number>;
@@ -119,7 +126,17 @@ export class OgameUniverseStore {
     this.persistPath =
       opts.persistPath ||
       process.env.WORLD_STATE_PATH ||
-      path.join(os.tmpdir(), "ogamex_pro_universe_v1.json");
+      DEFAULT_WORLD_STATE_PATH;
+    try {
+      const persistDir = path.dirname(this.persistPath);
+      if (persistDir && persistDir !== ".") {
+        fs.mkdirSync(persistDir, { recursive: true });
+        fs.accessSync(persistDir, fs.constants.W_OK);
+      }
+    } catch {
+      // Read-only runtime (e.g. Cloud Run): fall back to the temp directory.
+      this.persistPath = path.join(os.tmpdir(), "ogamex_pro_universe_v1.json");
+    }
     this.onUpdate = opts.onUpdate;
     this.state = this.loadOrSeed();
     this.tickInterval = setInterval(() => {

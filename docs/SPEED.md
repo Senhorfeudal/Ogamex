@@ -87,18 +87,18 @@ visitante (cookie/token), como todas as rotas `/api/ogame/*`.
 4. Todo o estado (jogadores, planetas, frotas e a velocidade) é serializado em
    um único JSON:
    - `WORLD_STATE_PATH`, se definido; senão
-   - `/tmp/ogamex_pro_universe_v1.json`.
+   - `data/universe.json` na raiz do projeto.
 5. Ao iniciar, `loadOrSeed` relê esse JSON e restaura a velocidade.
 6. `getSnapshot` envia `universeSpeed` ao cliente; a interface usa esse valor
    para marcar o botão ativo e calcular durações e estimativas.
 
 ## Persistência e jogo offline
 
-O padrão em `/tmp` é **volátil**: pode ser apagado ao reiniciar o ambiente ou o
-app, levando junto o Speed e todo o progresso.
+Por padrão o estado é salvo em `data/universe.json`, na raiz do projeto. A pasta
+`data/` já está no `.gitignore`, então o save não vai para o repositório e
+sobrevive a reinícios do servidor/app.
 
-Para um jogo offline de verdade, aponte `WORLD_STATE_PATH` para uma pasta
-persistente. A pasta `data/` já está no `.gitignore`:
+Para usar outro local, defina `WORLD_STATE_PATH`:
 
 ```bash
 # desenvolvimento
@@ -107,6 +107,14 @@ WORLD_STATE_PATH=/root/projects/Ogamex/data/universe.json npm run dev
 # produção
 WORLD_STATE_PATH=/caminho/persistente/universe.json npm start
 ```
+
+O arquivo antigo em `/tmp/ogamex_pro_universe_v1.json` não é lido por padrão.
+Se você tiver um save lá e quiser mantê-lo, copie manualmente para
+`data/universe.json` antes de iniciar.
+
+Se o diretório configurado não puder ser criado ou escrito (por exemplo, um
+filesystem somente leitura no Cloud Run), o servidor volta automaticamente para
+`/tmp/ogamex_pro_universe_v1.json`.
 
 Observação: o servidor não carrega `.env` automaticamente (`tsx server.ts`).
 As variáveis precisam vir do ambiente do processo (shell, systemd, Docker,
