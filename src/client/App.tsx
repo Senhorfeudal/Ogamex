@@ -326,6 +326,23 @@ export default function App() {
     }
   }, [activePlanet?.id, activePlanet?.name]);
 
+  // A fleet selection belongs to the planet it was made on. Reset it when the
+  // player changes colony so stale counts cannot be sent to the server.
+  useEffect(() => {
+    setFleetShips({});
+    setFleetCargo({ metal: 0, crystal: 0, deuterium: 0 });
+  }, [activePlanetId]);
+
+  useEffect(
+    () => () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     galaxySystemRef.current = galaxySystem;
   }, [galaxySystem]);
@@ -429,11 +446,11 @@ export default function App() {
     };
   }, [fetchState]);
 
-  // Smooth 250ms UI clock for countdowns & interpolated resources
+  // Smooth 500ms UI clock for countdowns & interpolated resources
   useEffect(() => {
     const id = window.setInterval(() => {
       setNowMs(Date.now());
-    }, 250);
+    }, 500);
     return () => window.clearInterval(id);
   }, []);
 

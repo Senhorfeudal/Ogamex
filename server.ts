@@ -27,7 +27,7 @@ import type {
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
-const HOST = "0.0.0.0";
+const HOST = process.env.HOST?.trim() || "0.0.0.0";
 
 type NodeIncomingReq = {
   method?: string;

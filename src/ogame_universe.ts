@@ -499,10 +499,10 @@ export class OgameUniverseStore {
         if (job.quantity <= 0) {
           planet.shipyardQueue.shift();
           if (planet.shipyardQueue.length > 0) {
-            planet.shipyardQueue[0].nextUnitAt = Math.max(
-              job.nextUnitAt + planet.shipyardQueue[0].unitDurationMs,
-              now + planet.shipyardQueue[0].unitDurationMs,
-            );
+            // Start the next job exactly when this one finished so units queued
+            // while the server was busy/offline still complete on schedule.
+            planet.shipyardQueue[0].nextUnitAt =
+              job.nextUnitAt + planet.shipyardQueue[0].unitDurationMs;
           }
         } else {
           job.nextUnitAt += job.unitDurationMs;
@@ -756,7 +756,7 @@ export class OgameUniverseStore {
       }
       this.accruePlanetResources(target, now);
       const defender = this.state.players[target.ownerId];
-      const probes = fleet.ships.espionage_probe ?? 1;
+      const probes = fleet.ships.espionage_probe ?? 0;
       const diff = (attacker.techs.espionage_tech ?? 0) - (defender?.techs.espionage_tech ?? 0);
       const intelScore = diff + Math.floor(Math.sqrt(probes));
 
@@ -1051,43 +1051,43 @@ export class OgameUniverseStore {
     const fireVolley = (shooters: SimUnit[], targets: SimUnit[]) => {
       let shots = 0;
       let totalPower = 0;
-      if (targets.length === 0) return { shots, totalPower };
+      // Only living units can be targeted. Dead units must not absorb shots that
+      // should be redistributed among the remaining defenders/attackers.
+      let living = targets.filter((t) => !t.dead);
+      if (living.length === 0) return { shots, totalPower };
 
       for (const shooter of shooters) {
+        if (shooter.attack <= 0) continue;
         let keepFiring = true;
         let safety = 0;
         while (keepFiring && safety < 16) {
           safety++;
-          const target = targets[Math.floor(Math.random() * targets.length)];
+          living = living.filter((t) => !t.dead);
+          if (living.length === 0) break;
+          const target = living[Math.floor(Math.random() * living.length)];
           shots++;
           totalPower += shooter.attack;
 
-          if (!target.dead) {
-            if (shooter.attack < target.maxShield * 0.01) {
-              // Shield bounce rule
-            } else if (target.shield >= shooter.attack) {
-              target.shield -= shooter.attack;
-            } else {
-              const bleed = shooter.attack - target.shield;
-              target.shield = 0;
-              target.hull -= bleed;
-              if (target.hull <= 0) {
+          if (shooter.attack < target.maxShield * 0.01) {
+            // Shield bounce rule
+          } else if (target.shield >= shooter.attack) {
+            target.shield -= shooter.attack;
+          } else {
+            const bleed = shooter.attack - target.shield;
+            target.shield = 0;
+            target.hull -= bleed;
+            if (target.hull <= 0) {
+              target.dead = true;
+            } else if (target.hull < target.maxHull * 0.7) {
+              const explodeChance = 1 - target.hull / target.maxHull;
+              if (Math.random() < explodeChance) {
                 target.dead = true;
-              } else if (target.hull < target.maxHull * 0.7) {
-                const explodeChance = 1 - target.hull / target.maxHull;
-                if (Math.random() < explodeChance) {
-                  target.dead = true;
-                }
               }
             }
           }
 
           const rf = shooter.rapidfire?.[target.unitId];
-          if (rf && rf > 1 && Math.random() < (rf - 1) / rf) {
-            keepFiring = true;
-          } else {
-            keepFiring = false;
-          }
+          keepFiring = Boolean(rf && rf > 1 && Math.random() < (rf - 1) / rf);
         }
       }
       return { shots, totalPower };
@@ -1227,6 +1227,23 @@ export class OgameUniverseStore {
     return { galaxy: g, system: s, slots };
   }
 
+  /**
+   * Galaxy view exposes fleet movement so other players can see traffic, but it
+   * must not leak cargo or full ship composition of someone else's fleet.
+   */
+  private toGalaxyFleetView(fleet: FleetMission, viewerId: string): FleetMission {
+    if (fleet.ownerId === viewerId) return fleet;
+    const leadShip = SHIP_ORDER.find((sId) => (fleet.ships[sId] ?? 0) > 0);
+    const ships: Partial<Record<ShipId, number>> = {};
+    if (leadShip) ships[leadShip] = 1;
+    return {
+      ...fleet,
+      ships,
+      cargo: { metal: 0, crystal: 0, deuterium: 0 },
+      fuelUsed: 0,
+    };
+  }
+
   getSnapshot(playerId: string, requestedSystem?: number): OgameClientSnapshot {
     const now = Date.now();
     const player = this.ensurePlayer(playerId);
@@ -1258,9 +1275,13 @@ export class OgameUniverseStore {
       planets,
       activeSystem,
       fleets: this.state.fleets.filter((f) => f.ownerId === playerId),
-      galaxyFleets: this.state.fleets.filter(
-        (f) => f.originCoords.system === activeSystem.system || f.targetCoords.system === activeSystem.system,
-      ),
+      galaxyFleets: this.state.fleets
+        .filter(
+          (f) =>
+            f.originCoords.system === activeSystem.system ||
+            f.targetCoords.system === activeSystem.system,
+        )
+        .map((f) => this.toGalaxyFleetView(f, playerId)),
     };
   }
 
@@ -1433,17 +1454,17 @@ export class OgameUniverseStore {
       this.state.universeSpeed,
     );
 
-    const hasPrev = planet.shipyardQueue.length > 0;
+    const prev = planet.shipyardQueue[planet.shipyardQueue.length - 1];
+    const prevLastUnitAt = prev
+      ? prev.nextUnitAt + Math.max(0, prev.quantity - 1) * prev.unitDurationMs
+      : now;
     planet.shipyardQueue.push({
       kind,
       unitId,
       quantity: qty,
       unitDurationMs,
-      nextUnitAt: hasPrev ? now + unitDurationMs * 9999 : now + unitDurationMs,
+      nextUnitAt: Math.max(now, prevLastUnitAt) + unitDurationMs,
     });
-    if (!hasPrev && planet.shipyardQueue[0]) {
-      planet.shipyardQueue[0].nextUnitAt = now + unitDurationMs;
-    }
     this.schedulePersist();
     return { ok: true };
   }
@@ -1502,6 +1523,9 @@ export class OgameUniverseStore {
     }
     if (mission === "recycle" && (cleanShips.recycler ?? 0) < 1) {
       return { ok: false, error: "Reciclar requer ao menos 1 Reciclador." };
+    }
+    if (mission === "espionage" && (cleanShips.espionage_probe ?? 0) < 1) {
+      return { ok: false, error: "Espionar requer ao menos 1 Sonda de Espionagem." };
     }
 
     const metrics = computeFlightMetrics(
@@ -1565,6 +1589,9 @@ export class OgameUniverseStore {
 
   recallFleet(playerId: string, fleetId: string): { ok: true } | { ok: false; error: string } {
     const now = Date.now();
+    // Resolve any arrival that is already due before allowing a recall, otherwise
+    // a player could dodge an incoming combat by recalling at the exact arrival time.
+    this.advanceUniverse(now);
     const fleet = this.state.fleets.find((f) => f.id === fleetId && f.ownerId === playerId);
     if (!fleet) return { ok: false, error: "Frota não encontrada." };
     if (fleet.phase === "returning") return { ok: false, error: "Frota já está retornando." };
