@@ -248,6 +248,8 @@ export type DefenseId =
 
 export type PlanetBiome = "terran" | "oceanic" | "volcanic" | "ice" | "desert" | "crystal";
 
+export type NpcTier = "abandoned" | "pirate" | "imperial";
+
 export interface Coordinates {
   galaxy: number;
   system: number;
@@ -303,6 +305,7 @@ export interface PlanetState {
   defenses: Record<DefenseId, number>;
   buildingQueue: BuildingQueueItem | null;
   shipyardQueue: ShipyardQueueItem[];
+  npcTier?: NpcTier;
 }
 
 export type FleetMissionKind =
@@ -367,7 +370,7 @@ export interface CombatRoundSummary {
 
 export interface UniverseReport {
   id: string;
-  kind: "combat" | "espionage" | "expedition" | "transport" | "colonize" | "recycle";
+  kind: "combat" | "espionage" | "expedition" | "transport" | "colonize" | "recycle" | "alert";
   title: string;
   createdAt: number;
   read: boolean;
@@ -427,6 +430,52 @@ export interface PlayerEmpireState {
   researchQueue: ResearchQueueItem | null;
   planetIds: string[];
   reports: UniverseReport[];
+  isNpc?: boolean;
+  honor?: number;
+  economyPoints?: number;
+  researchPoints?: number;
+  militaryPoints?: number;
+  npcNextAttackAt?: number;
+}
+
+export interface AttackLogEntry {
+  attackerId: string;
+  targetPlanetId: string;
+  at: number;
+}
+
+export interface NoobProtectionStatus {
+  active: boolean;
+  factor: number;
+  bandMax: number | null;
+}
+
+export type RankingCategory = "total" | "economy" | "research" | "military" | "honor";
+
+export interface RankingEntry {
+  id: string;
+  commanderName: string;
+  isNpc: boolean;
+  points: number;
+  economyPoints: number;
+  researchPoints: number;
+  militaryPoints: number;
+  honor: number;
+  honorTitle: string;
+}
+
+export interface IncomingFleetView {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  originCoords: Coordinates;
+  targetCoords: Coordinates;
+  targetPlanetId: string | null;
+  targetName: string;
+  arrivalAt: number;
+  mission: FleetMissionKind;
+  totalShips: number;
+  isNpc: boolean;
 }
 
 export interface OgameClientSnapshot {
@@ -441,5 +490,8 @@ export interface OgameClientSnapshot {
   };
   fleets: FleetMission[];
   galaxyFleets: FleetMission[];
+  incomingFleets: IncomingFleetView[];
+  rankings: RankingEntry[];
+  protection: NoobProtectionStatus;
   visitorToken?: string;
 }

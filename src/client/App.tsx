@@ -11,6 +11,7 @@ import {
   DEFENSE_DEFS,
   DEFENSE_ORDER,
   formatCoords,
+  GALAXY_COUNT,
   getBuildingBuildDurationMs,
   getBuildingUpgradeCost,
   getResearchDurationMs,
@@ -18,16 +19,19 @@ import {
   getUnitBuildDurationMs,
   SHIP_DEFS,
   SHIP_ORDER,
+  SYSTEMS_PER_GALAXY,
   TECH_DEFS,
   TECH_ORDER,
   UNIVERSE_SPEEDS,
 } from "../shared/ogame_catalog";
+import { honorTitle, rankingValue } from "../shared/ogame_protection";
 import type {
   BuildingId,
   DarkMarketItemId,
   DefenseId,
   FleetMissionKind,
   OgameClientSnapshot,
+  RankingCategory,
   ShipId,
   TechId,
 } from "../types";
@@ -48,6 +52,7 @@ type DockTab =
   | "defense"
   | "fleet"
   | "galaxy"
+  | "ranking"
   | "reports"
   | "dark_market";
 
@@ -95,6 +100,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<OgameClientSnapshot | null>(null);
   const [activePlanetId, setActivePlanetId] = useState<string>("");
   const [galaxySystem, setGalaxySystem] = useState<number>(1);
+  const [galaxyId, setGalaxyId] = useState<number>(1);
   const [viewMode, setViewMode] = useState<ViewMode>("planet");
   const [activeTab, setActiveTab] = useState<DockTab>("overview");
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
@@ -135,10 +141,12 @@ export default function App() {
 
   // Fleet Planner State
   const [fleetShips, setFleetShips] = useState<Partial<Record<ShipId, number>>>({});
+  const [targetGalaxy, setTargetGalaxy] = useState<number>(1);
   const [targetSystem, setTargetSystem] = useState<number>(1);
   const [targetPosition, setTargetPosition] = useState<number>(3);
   const [fleetMission, setFleetMission] = useState<FleetMissionKind>("attack");
   const [fleetSpeedPct, setFleetSpeedPct] = useState<number>(100);
+  const [rankingCategory, setRankingCategory] = useState<RankingCategory>("total");
   const [fleetCargo, setFleetCargo] = useState<{ metal: number; crystal: number; deuterium: number }>({
     metal: 0,
     crystal: 0,
@@ -158,8 +166,10 @@ export default function App() {
   const visitorTokenRef = useRef<string>("");
   const playerIdRef = useRef<string>("");
   const galaxySystemRef = useRef<number>(1);
+  const galaxyIdRef = useRef<number>(1);
   const fetchInFlightRef = useRef<Promise<void> | null>(null);
   const lastWsSyncMsRef = useRef<number>(0);
+  const incomingAlertIdsRef = useRef<Set<string>>(new Set());
   const [connError, setConnError] = useState<string | null>(null);
 
   const readVisitorToken = useCallback((): string => {
@@ -212,6 +222,12 @@ export default function App() {
     if (data.player?.id) {
       playerIdRef.current = data.player.id;
     }
+    if (data.activeSystem) {
+      galaxyIdRef.current = data.activeSystem.galaxy;
+      galaxySystemRef.current = data.activeSystem.system;
+      setGalaxyId(data.activeSystem.galaxy);
+      setGalaxySystem(data.activeSystem.system);
+    }
     setConnError(null);
     setSnapshot(data);
     setNowMs(Date.now());
@@ -223,14 +239,19 @@ export default function App() {
   }, []);
 
   const fetchState = useCallback(
-    async (sysOverride?: number): Promise<void> => {
-      if (fetchInFlightRef.current && sysOverride === undefined) {
+    async (sysOverride?: number, galaxyOverride?: number): Promise<void> => {
+      if (
+        fetchInFlightRef.current &&
+        sysOverride === undefined &&
+        galaxyOverride === undefined
+      ) {
         return fetchInFlightRef.current;
       }
       const run = (async () => {
         try {
           const sys = sysOverride ?? galaxySystemRef.current;
-          const res = await fetch(`/api/ogame/state?system=${sys}`, {
+          const gal = galaxyOverride ?? galaxyIdRef.current;
+          const res = await fetch(`/api/ogame/state?system=${sys}&galaxy=${gal}`, {
             headers: buildHeaders(false),
             credentials: "same-origin",
           });
@@ -254,7 +275,7 @@ export default function App() {
           setConnError("Erro de conexão com o servidor estelar. Tentando reconectar...");
         }
       })();
-      if (sysOverride === undefined) {
+      if (sysOverride === undefined && galaxyOverride === undefined) {
         fetchInFlightRef.current = run;
       }
       try {
@@ -276,7 +297,11 @@ export default function App() {
           method: "POST",
           headers: buildHeaders(true),
           credentials: "same-origin",
-          body: JSON.stringify(body),
+          body: JSON.stringify({
+            ...body,
+            system: galaxySystemRef.current,
+            galaxy: galaxyIdRef.current,
+          }),
         });
       } catch {
         showToast("Erro de conexão com o servidor estelar.", true);
@@ -348,6 +373,10 @@ export default function App() {
     galaxySystemRef.current = galaxySystem;
   }, [galaxySystem]);
 
+  useEffect(() => {
+    galaxyIdRef.current = galaxyId;
+  }, [galaxyId]);
+
   // Mount Three.js engine once
   useEffect(() => {
     const mount = canvasMountRef.current;
@@ -365,6 +394,7 @@ export default function App() {
       onSelectGalaxySlot: (pos) => {
         audioSynth.playClick();
         setViewMode("galaxy");
+        setTargetGalaxy(galaxyIdRef.current);
         setTargetSystem(galaxySystemRef.current);
         setTargetPosition(pos);
         setActiveTab("galaxy");
@@ -403,7 +433,7 @@ export default function App() {
 
   // Initial fetch + polling + WebSocket live tick sync (stable lifetime effect)
   useEffect(() => {
-    void fetchState(galaxySystemRef.current);
+    void fetchState(galaxySystemRef.current, galaxyIdRef.current);
 
     const pollTimer = window.setInterval(() => {
       void fetchState();
@@ -518,6 +548,22 @@ export default function App() {
     [snapshot],
   );
 
+  useEffect(() => {
+    const current = new Set((snapshot?.incomingFleets ?? []).map((f) => f.id));
+    let hasNew = false;
+    for (const id of current) {
+      if (!incomingAlertIdsRef.current.has(id)) {
+        hasNew = true;
+        break;
+      }
+    }
+    incomingAlertIdsRef.current = current;
+    if (hasNew) {
+      audioSynth.playAlert();
+      showToast("Frota inimiga a caminho! Verifique as defesas.", true);
+    }
+  }, [snapshot?.incomingFleets, showToast]);
+
   const fleetPreviewMetrics = useMemo(() => {
     if (!activePlanet || !snapshot) {
       return { durationMs: 0, fuel: 0, cargoCap: 0, minSpeed: 0 };
@@ -525,27 +571,53 @@ export default function App() {
     return computeFlightMetrics(
       fleetShips,
       activePlanet.coords,
-      { galaxy: 1, system: targetSystem, position: fleetMission === "expedition" ? 16 : targetPosition },
+      {
+        galaxy: targetGalaxy,
+        system: targetSystem,
+        position: fleetMission === "expedition" ? 16 : targetPosition,
+      },
       snapshot.player.techs,
       fleetSpeedPct,
       snapshot.universeSpeed,
     );
-  }, [activePlanet, snapshot, fleetShips, targetSystem, targetPosition, fleetMission, fleetSpeedPct]);
+  }, [
+    activePlanet,
+    snapshot,
+    fleetShips,
+    targetGalaxy,
+    targetSystem,
+    targetPosition,
+    fleetMission,
+    fleetSpeedPct,
+  ]);
 
   const handleSwitchView = useCallback((mode: ViewMode) => {
     setViewMode(mode);
     engineRef.current?.setViewMode(mode);
   }, []);
 
-  const handleSwitchSystem = (sys: number) => {
-    const clean = Math.max(1, Math.min(5, sys));
+  const handleSwitchSystem = (sys: number, galaxyOverride?: number) => {
+    const cleanGal = Math.max(1, Math.min(GALAXY_COUNT, galaxyOverride ?? galaxyId));
+    const clean = Math.max(1, Math.min(SYSTEMS_PER_GALAXY, sys));
+    galaxyIdRef.current = cleanGal;
+    galaxySystemRef.current = clean;
+    setGalaxyId(cleanGal);
     setGalaxySystem(clean);
-    void fetchState(clean);
+    void fetchState(clean, cleanGal);
+  };
+
+  const handleSwitchGalaxy = (gal: number) => {
+    const cleanGal = Math.max(1, Math.min(GALAXY_COUNT, gal));
+    galaxyIdRef.current = cleanGal;
+    setGalaxyId(cleanGal);
+    void fetchState(galaxySystemRef.current, cleanGal);
   };
 
   const handleQuickMissionFromGalaxy = (pos: number, mission: FleetMissionKind) => {
     if (!activePlanet) return;
     audioSynth.playClick();
+    const galaxy = galaxyId;
+    setTargetGalaxy(galaxy);
     setTargetSystem(galaxySystem);
     setTargetPosition(pos);
     setFleetMission(mission);
@@ -557,13 +629,13 @@ export default function App() {
         "/api/ogame/fleet",
         {
           planetId: activePlanet.id,
-          targetCoords: { galaxy: 1, system: galaxySystem, position: pos },
+          targetCoords: { galaxy, system: galaxySystem, position: pos },
           mission: "espionage",
           ships: { espionage_probe: 1 },
           cargo: { metal: 0, crystal: 0, deuterium: 0 },
           speedPct: 100,
         },
-        `Sonda de espionagem enviada para [1:${galaxySystem}:${pos}]!`,
+        `Sonda de espionagem enviada para [${galaxy}:${galaxySystem}:${pos}]!`,
       ).then((ok) => {
         if (ok) audioSynth.playFleetLaunch();
       });
@@ -999,18 +1071,38 @@ export default function App() {
 
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(145px, 1fr))", gap: 8, marginTop: 10 }}>
             <label style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              Sistema (1-5)
+              Galáxia (1-{GALAXY_COUNT})
               <input
                 type="number"
                 min={1}
-                max={5}
+                max={GALAXY_COUNT}
+                className="text-input"
+                style={{ width: "100%", marginTop: 3 }}
+                value={targetGalaxy}
+                onChange={(e) => {
+                  const nextGal = Math.max(1, Math.min(GALAXY_COUNT, Number(e.target.value) || 1));
+                  setTargetGalaxy(nextGal);
+                  handleSwitchSystem(targetSystem, nextGal);
+                  handleSwitchView("galaxy");
+                }}
+              />
+            </label>
+            <label style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              Sistema (1-{SYSTEMS_PER_GALAXY})
+              <input
+                type="number"
+                min={1}
+                max={SYSTEMS_PER_GALAXY}
                 className="text-input"
                 style={{ width: "100%", marginTop: 3 }}
                 value={targetSystem}
                 onChange={(e) => {
-                  const nextSys = Math.max(1, Math.min(5, Number(e.target.value) || 1));
+                  const nextSys = Math.max(
+                    1,
+                    Math.min(SYSTEMS_PER_GALAXY, Number(e.target.value) || 1),
+                  );
                   setTargetSystem(nextSys);
-                  handleSwitchSystem(nextSys);
+                  handleSwitchSystem(nextSys, targetGalaxy);
                   handleSwitchView("galaxy");
                   engineRef.current?.focusGalaxySlot(
                     fleetMission === "expedition" ? 16 : targetPosition,
@@ -1136,7 +1228,7 @@ export default function App() {
                   {
                     planetId: activePlanet.id,
                     targetCoords: {
-                      galaxy: 1,
+                      galaxy: targetGalaxy,
                       system: targetSystem,
                       position: fleetMission === "expedition" ? 16 : targetPosition,
                     },
@@ -1221,23 +1313,57 @@ export default function App() {
     if (!snapshot) return null;
     return (
       <div>
-          <div className="galaxy-toolbar">
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>Galáxia 1 · Sistema:</span>
-            {[1, 2, 3, 4, 5].map((s) => (
+        <div className="galaxy-toolbar">
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>Galáxia:</span>
+            {Array.from({ length: GALAXY_COUNT }, (_, i) => i + 1).map((g) => (
               <button
-                key={s}
+                key={g}
                 type="button"
-                className={`ctrl-btn ${galaxySystem === s ? "is-active" : ""}`}
+                className={`ctrl-btn ${galaxyId === g ? "is-active" : ""}`}
                 onClick={() => {
                   audioSynth.playClick();
-                  handleSwitchSystem(s);
+                  handleSwitchGalaxy(g);
                   handleSwitchView("galaxy");
                 }}
               >
-                [1:{s}]
+                {g}
               </button>
             ))}
+            <span style={{ fontSize: 12, color: "var(--text-muted)", marginLeft: 6 }}>Sistema:</span>
+            <button
+              type="button"
+              className="ctrl-btn"
+              onClick={() => handleSwitchSystem(galaxySystem - 1)}
+            >
+              ◀
+            </button>
+            <input
+              type="number"
+              min={1}
+              max={SYSTEMS_PER_GALAXY}
+              className="text-input"
+              style={{ width: 62 }}
+              value={galaxySystem}
+              onChange={(e) => handleSwitchSystem(Number(e.target.value) || 1)}
+            />
+            <button
+              type="button"
+              className="ctrl-btn"
+              onClick={() => handleSwitchSystem(galaxySystem + 1)}
+            >
+              ▶
+            </button>
+            <span
+              style={{
+                fontFamily: "var(--font-mono)",
+                fontSize: 12,
+                color: "var(--accent-cyan)",
+                marginLeft: 6,
+              }}
+            >
+              [{galaxyId}:{galaxySystem}]
+            </span>
           </div>
           <span className="card-desc">
             Arraste o mapa 3D para girar, use o botão direito/2 dedos para mover ou clique em um planeta para agir.
@@ -1340,6 +1466,105 @@ export default function App() {
             ))}
           </tbody>
         </table>
+        </div>
+      </div>
+    );
+  };
+
+  const renderRankingTab = () => {
+    if (!snapshot) return null;
+    const categories: Array<[RankingCategory, string]> = [
+      ["total", "Total"],
+      ["economy", "Economia"],
+      ["research", "Pesquisa"],
+      ["military", "Militar"],
+      ["honor", "Honra"],
+    ];
+    const sorted = [...snapshot.rankings].sort(
+      (a, b) => rankingValue(b, rankingCategory) - rankingValue(a, rankingCategory),
+    );
+
+    return (
+      <div>
+        <div className="galaxy-toolbar">
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>Ranking:</span>
+            {categories.map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`ctrl-btn ${rankingCategory === id ? "is-active" : ""}`}
+                onClick={() => {
+                  audioSynth.playClick();
+                  setRankingCategory(id);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <span className="card-desc">
+            {snapshot.rankings.length} comandantes no universo. NPCs aparecem marcados.
+          </span>
+        </div>
+
+        <div className="galaxy-table-wrap">
+          <table className="galaxy-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Comandante</th>
+                <th>Total</th>
+                <th>Economia</th>
+                <th>Pesquisa</th>
+                <th>Militar</th>
+                <th>Honra</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.map((entry, index) => (
+                <tr
+                  key={entry.id}
+                  className={entry.id === snapshot.player.id ? "ranking-self" : undefined}
+                >
+                  <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>{index + 1}</td>
+                  <td>
+                    <span style={{ fontWeight: 700 }}>
+                      {entry.commanderName}
+                      {entry.id === snapshot.player.id ? " (você)" : ""}
+                    </span>
+                    {entry.isNpc && (
+                      <span className="cost-tag" style={{ marginLeft: 6, fontSize: 10 }}>
+                        NPC
+                      </span>
+                    )}
+                    <span style={{ color: "var(--text-muted)", fontSize: 10.5, display: "block" }}>
+                      {entry.honorTitle}
+                    </span>
+                  </td>
+                  <td style={{ fontFamily: "var(--font-mono)" }}>{formatNumber(entry.points)}</td>
+                  <td style={{ fontFamily: "var(--font-mono)" }}>
+                    {formatNumber(entry.economyPoints)}
+                  </td>
+                  <td style={{ fontFamily: "var(--font-mono)" }}>
+                    {formatNumber(entry.researchPoints)}
+                  </td>
+                  <td style={{ fontFamily: "var(--font-mono)" }}>
+                    {formatNumber(entry.militaryPoints)}
+                  </td>
+                  <td
+                    style={{
+                      fontFamily: "var(--font-mono)",
+                      color: entry.honor < 0 ? "#fca5a5" : "var(--accent-amber)",
+                    }}
+                  >
+                    {entry.honor > 0 ? "+" : ""}
+                    {formatNumber(entry.honor)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </div>
     );
@@ -1470,6 +1695,30 @@ export default function App() {
               >
                 {formatNumber(liveDarkMatter)} MN
               </button>
+            </strong>
+          </div>
+
+          <div className="stat-line">
+            <span>Honra</span>
+            <strong style={{ color: (snapshot.player.honor ?? 0) < 0 ? "#fca5a5" : "var(--accent-amber)" }}>
+              {honorTitle(snapshot.player.honor ?? 0)} · {(snapshot.player.honor ?? 0) > 0 ? "+" : ""}
+              {formatNumber(snapshot.player.honor ?? 0)}
+            </strong>
+          </div>
+          <div className="stat-line">
+            <span>Noob Protection</span>
+            <strong style={{ fontFamily: "var(--font-mono)", color: snapshot.protection.active ? "var(--accent-cyan)" : "var(--text-muted)" }}>
+              {snapshot.protection.active
+                ? `Até ${formatNumber(snapshot.protection.bandMax ?? 0)} pts (1:${snapshot.protection.factor})`
+                : "Sem proteção (acima de 500k pts)"}
+            </strong>
+          </div>
+          <div className="stat-line">
+            <span>Pontos por categoria</span>
+            <strong style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+              E {formatNumber(snapshot.player.economyPoints ?? 0)} · P{" "}
+              {formatNumber(snapshot.player.researchPoints ?? 0)} · M{" "}
+              {formatNumber(snapshot.player.militaryPoints ?? 0)}
             </strong>
           </div>
 
@@ -1756,6 +2005,25 @@ export default function App() {
         </div>
       )}
 
+      {!hudHidden && snapshot && snapshot.incomingFleets.length > 0 && (
+        <div className="incoming-alert" role="alert">
+          <div className="incoming-alert-title">
+            ⚠ Frota inimiga a caminho ({snapshot.incomingFleets.length})
+          </div>
+          {snapshot.incomingFleets.slice(0, 3).map((fleet) => (
+            <div key={fleet.id} className="incoming-alert-line">
+              <span>
+                {fleet.isNpc ? "NPC" : "Jogador"} <strong>{fleet.ownerName}</strong> ·{" "}
+                {fleet.targetName}
+              </span>
+              <span className="incoming-alert-eta">
+                {formatDuration(fleet.arrivalAt - nowMs)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Main HUD Overlay */}
       {!hudHidden && (
         <div className="hud-layer">
@@ -1952,6 +2220,7 @@ export default function App() {
                     ["defense", "Defesa"],
                     ["fleet", "Frota"],
                     ["galaxy", "Galáxia"],
+                    ["ranking", "Ranking"],
                     ["reports", "Relatórios"],
                     ["dark_market", "Comércio MN"],
                   ] as [DockTab, string][]
@@ -2047,6 +2316,8 @@ export default function App() {
                   renderFleetTab()
                 ) : activeTab === "galaxy" ? (
                   renderGalaxyTab()
+                ) : activeTab === "ranking" ? (
+                  renderRankingTab()
                 ) : activeTab === "dark_market" ? (
                   renderDarkMarketTab()
                 ) : (

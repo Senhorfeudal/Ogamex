@@ -22,6 +22,16 @@ export const UNIVERSE_SPEEDS = [10, 60, 300] as const;
 export const DEFAULT_UNIVERSE_SPEED = 60;
 export type UniverseSpeed = (typeof UNIVERSE_SPEEDS)[number];
 
+/**
+ * Dimensões do universo offline. O OGame oficial usa 4–9 galáxias com 499
+ * sistemas e 15 posições colonizáveis (posição 16 = espaço profundo). Para um
+ * save local, 3 × 99 × 15 (4.455 slots) mantém a sensação de escala sem inflar
+ * o arquivo nem a navegação.
+ */
+export const GALAXY_COUNT = 3;
+export const SYSTEMS_PER_GALAXY = 99;
+export const SLOTS_PER_SYSTEM = 15;
+
 export function normalizeUniverseSpeed(speed: number): number {
   return (UNIVERSE_SPEEDS as readonly number[]).includes(speed)
     ? speed

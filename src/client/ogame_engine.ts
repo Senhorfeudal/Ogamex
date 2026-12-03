@@ -846,6 +846,7 @@ export class OgameVoxelEngine {
     }
 
     const sys = snapshot.activeSystem.system;
+    const gal = snapshot.activeSystem.galaxy;
     // 2. 15 Orbital Slots
     for (const slot of snapshot.activeSystem.slots) {
       const radius = slotOrbitRadius(slot.position);
@@ -922,8 +923,8 @@ export class OgameVoxelEngine {
         kind: "galaxySlot",
         position: slot.position,
         title: slot.planetId
-          ? `${slot.name} ${formatCoords({ galaxy: 1, system: sys, position: slot.position })}`
-          : `Espaço Livre [1:${sys}:${slot.position}]`,
+          ? `${slot.name} ${formatCoords({ galaxy: gal, system: sys, position: slot.position })}`
+          : `Espaço Livre [${gal}:${sys}:${slot.position}]`,
         subtitle: slot.planetId
           ? `${slot.ownerName ?? "Desconhecido"} · ${biomeLabel(slot.biome ?? "terran")}`
           : "Clique para selecionar coordenadas de colonização/expedição",
@@ -1022,6 +1023,7 @@ export class OgameVoxelEngine {
     }
 
     const gSig = JSON.stringify({
+      gal: snapshot.activeSystem.galaxy,
       sys: snapshot.activeSystem.system,
       slots: snapshot.activeSystem.slots.map((s) => ({
         p: s.position,

@@ -15,6 +15,7 @@ import {
   DEFENSE_DEFS,
   DEFENSE_ORDER,
   formatCoords,
+  GALAXY_COUNT,
   getBuildingBuildDurationMs,
   getBuildingUpgradeCost,
   getResearchDurationMs,
@@ -23,10 +24,21 @@ import {
   normalizeUniverseSpeed,
   SHIP_DEFS,
   SHIP_ORDER,
+  SLOTS_PER_SYSTEM,
+  SYSTEMS_PER_GALAXY,
   TECH_DEFS,
   TECH_ORDER,
 } from "./shared/ogame_catalog";
+import {
+  combatHonorDelta,
+  honorTitle,
+  isBashingBlocked,
+  isWithinNoobBand,
+  noobProtectionStatus,
+  pruneAttackLog,
+} from "./shared/ogame_protection";
 import type {
+  AttackLogEntry,
   BuildingId,
   CombatRoundSummary,
   Coordinates,
@@ -36,19 +48,32 @@ import type {
   FleetMission,
   FleetMissionKind,
   GalaxySlotView,
+  IncomingFleetView,
+  NpcTier,
   OgameClientSnapshot,
   PlanetBiome,
   PlanetState,
   PlayerEmpireState,
+  RankingEntry,
   ResourceBundle,
   ShipId,
   TechId,
   UniverseReport,
 } from "./types";
 
-const MAX_GALAXIES = 1;
-const MAX_SYSTEMS = 5;
-const SLOTS_PER_SYSTEM = 15;
+const MAX_GALAXIES = GALAXY_COUNT;
+const MAX_SYSTEMS = SYSTEMS_PER_GALAXY;
+const EXPEDITION_POSITION = 16;
+
+// Cadência da IA dos NPCs (tempo real). O limite diário por jogador evita que
+// uma noite offline vire uma avalanche de ataques.
+const NPC_AI_INTERVAL_MS = 20_000;
+const NPC_ATTACK_INTERVAL_MS = 10 * 60_000;
+const NPC_PER_NPC_COOLDOWN_MS = 20 * 60_000;
+const NPC_MAX_ATTACKS_PER_PLAYER_PER_DAY = 6;
+const NPC_MIN_LOOT_VALUE = 2_000;
+const NPC_PIRATE_FLOOR_POINTS = 1_200;
+const NPC_IMPERIAL_FLOOR_POINTS = 24_000;
 
 // Persist next to the project (data/ is gitignored) so an offline game keeps
 // its progress and universe speed across restarts. Override with
@@ -107,6 +132,135 @@ interface PersistedUniverse {
   planets: Record<string, PlanetState>;
   debris: Record<string, DebrisField>;
   fleets: FleetMission[];
+  attackLog?: AttackLogEntry[];
+  lastNpcAiAt?: number;
+  lastNpcAttackAt?: number;
+}
+
+const NPC_ROMAN = ["", "II", "III", "IV", "V", "VI"];
+
+const NPC_TIER_DATA: Record<
+  NpcTier,
+  { names: string[]; planetNames: string[]; points: number[] }
+> = {
+  abandoned: {
+    names: [
+      "Colônia Antiga",
+      "Mineradora Zeta",
+      "Estação Silício",
+      "Éden Esquecido",
+      "Veio Dourado",
+      "Cristália",
+      "Ruínas de Orin",
+      "Depósito K-7",
+    ],
+    planetNames: [
+      "Éden Esquecido",
+      "Veio Dourado",
+      "Cristália",
+      "Poeira de Órion",
+      "Campo Fóssil",
+      "Veio de Quartzo",
+      "Relíquia Perdida",
+      "Silo Abandonado",
+    ],
+    points: [
+      190, 400, 800, 1_500, 3_000, 6_000, 12_000, 25_000, 50_000, 100_000,
+      250_000, 600_000, 1_200_000, 2_400_000,
+    ],
+  },
+  pirate: {
+    names: [
+      "Corsário Kael",
+      "Sindicato Vex",
+      "Frota Ferro",
+      "Corsários Bruma",
+      "Contrabandistas Íris",
+      "Clã Obsidiana",
+      "Bando de Nix",
+      "Esmagadores",
+      "Mercenários Talos",
+      "Frota Cinza",
+    ],
+    planetNames: [
+      "Ninho Sombrio",
+      "Forja Rubra",
+      "Cinturão IX",
+      "Abismo Azul",
+      "Porto Clandestino",
+      "Doca Fantasma",
+      "Covil de Nix",
+      "Estaleiro Negro",
+      "Base Talos",
+      "Ancoradouro Cinza",
+    ],
+    points: [
+      6_000, 12_000, 25_000, 50_000, 100_000, 200_000, 400_000, 800_000,
+      1_600_000, 3_200_000, 6_400_000, 12_800_000, 25_600_000,
+    ],
+  },
+  imperial: {
+    names: [
+      "Império Krynn",
+      "Legião Solaris",
+      "Arcontes Ômega",
+      "Domínio Vhal",
+      "Concílio Aurum",
+      "Trono de Vidro",
+      "Casa Sable",
+      "Ordem do Eclipse",
+      "Império Meridian",
+      "Alta Corte de Aeth",
+    ],
+    planetNames: [
+      "Bastilha Aurora",
+      "Cidadela Alta",
+      "Núcleo Prime",
+      "Palácio de Vhal",
+      "Cúpula Dourada",
+      "Trono de Vidro",
+      "Fortaleza Sable",
+      "Eclipse Eterno",
+      "Meridiano Zero",
+      "Corte de Aeth",
+    ],
+    points: [
+      120_000, 240_000, 480_000, 960_000, 1_920_000, 3_840_000, 7_680_000,
+      15_360_000, 30_720_000, 61_440_000, 122_880_000, 245_760_000,
+      491_520_000,
+    ],
+  },
+};
+
+function npcName(base: string[], index: number): string {
+  const name = base[index % base.length];
+  const cycle = Math.floor(index / base.length);
+  return cycle > 0 ? `${name} ${NPC_ROMAN[Math.min(cycle, NPC_ROMAN.length - 1)]}` : name;
+}
+
+function pointBreakdown(points: number): { economy: number; research: number; military: number } {
+  const economy = Math.floor(points * 0.4);
+  const research = Math.floor(points * 0.2);
+  return { economy, research, military: Math.max(0, points - economy - research) };
+}
+
+function npcAttackerFloor(tier: NpcTier): number {
+  if (tier === "pirate") return NPC_PIRATE_FLOOR_POINTS;
+  if (tier === "imperial") return NPC_IMPERIAL_FLOOR_POINTS;
+  return Number.POSITIVE_INFINITY;
+}
+
+function isCombatShip(id: ShipId): boolean {
+  return (
+    id === "light_fighter" ||
+    id === "heavy_fighter" ||
+    id === "cruiser" ||
+    id === "battleship" ||
+    id === "battlecruiser" ||
+    id === "bomber" ||
+    id === "destroyer" ||
+    id === "deathstar"
+  );
 }
 
 export interface UniverseUpdateEvent {
@@ -168,19 +322,12 @@ export class OgameUniverseStore {
     try {
       if (fs.existsSync(this.persistPath)) {
         const raw = JSON.parse(fs.readFileSync(this.persistPath, "utf8")) as PersistedUniverse;
-        if (raw && raw.version === 1 && raw.players && raw.planets) {
-          for (const planet of Object.values(raw.planets)) {
-            planet.buildings = { ...emptyBuildings(), ...(planet.buildings ?? {}) };
-            planet.ships = { ...emptyShips(), ...(planet.ships ?? {}) };
-            planet.defenses = { ...emptyDefenses(), ...(planet.defenses ?? {}) };
-          }
-          for (const player of Object.values(raw.players)) {
-            player.techs = { ...emptyTechs(), ...(player.techs ?? {}) };
-            if (typeof player.darkMatter !== "number" || !Number.isFinite(player.darkMatter)) {
-              player.darkMatter = 0;
-            }
-          }
+        if (raw && raw.players && raw.planets && raw.version === 2) {
+          this.normalizeUniverse(raw);
           return raw;
+        }
+        if (raw && raw.players && raw.planets && raw.version === 1) {
+          return this.migrateV1(raw);
         }
       }
     } catch {
@@ -189,126 +336,235 @@ export class OgameUniverseStore {
     return this.createSeedUniverse();
   }
 
-  private createSeedUniverse(): PersistedUniverse {
-    const now = Date.now();
-    const players: Record<string, PlayerEmpireState> = {};
-    const planets: Record<string, PlanetState> = {};
-    const debris: Record<string, DebrisField> = {};
-
-    const npcConfigs: Array<{
-      id: string;
-      name: string;
-      planetName: string;
-      coords: Coordinates;
-      tier: "pirate" | "abandoned" | "imperial";
-    }> = [
-      { id: "npc_pirate_1", name: "Corsário Kael", planetName: "Ninho Sombrio", coords: { galaxy: 1, system: 1, position: 3 }, tier: "pirate" },
-      { id: "npc_abandoned_1", name: "Colônia Antiga", planetName: "Éden Esquecido", coords: { galaxy: 1, system: 1, position: 5 }, tier: "abandoned" },
-      { id: "npc_pirate_2", name: "Sindicato Vex", planetName: "Forja Rubra", coords: { galaxy: 1, system: 1, position: 8 }, tier: "pirate" },
-      { id: "npc_imperial_1", name: "Império Krynn", planetName: "Bastilha Aurora", coords: { galaxy: 1, system: 1, position: 11 }, tier: "imperial" },
-      { id: "npc_abandoned_2", name: "Mineradora Zeta", planetName: "Veio Dourado", coords: { galaxy: 1, system: 1, position: 13 }, tier: "abandoned" },
-      { id: "npc_pirate_3", name: "Frota Ferro", planetName: "Cinturão IX", coords: { galaxy: 1, system: 2, position: 4 }, tier: "pirate" },
-      { id: "npc_abandoned_3", name: "Estação Silício", planetName: "Cristália", coords: { galaxy: 1, system: 2, position: 7 }, tier: "abandoned" },
-      { id: "npc_imperial_2", name: "Legião Solaris", planetName: "Cidadela Alta", coords: { galaxy: 1, system: 2, position: 10 }, tier: "imperial" },
-      { id: "npc_pirate_4", name: "Corsários Bruma", planetName: "Abismo Azul", coords: { galaxy: 1, system: 3, position: 6 }, tier: "pirate" },
-      { id: "npc_imperial_3", name: "Arcontes Ômega", planetName: "Núcleo Prime", coords: { galaxy: 1, system: 3, position: 9 }, tier: "imperial" },
-    ];
-
-    for (let i = 0; i < npcConfigs.length; i++) {
-      const cfg = npcConfigs[i];
-      const techs = emptyTechs();
-      const buildings = emptyBuildings();
-      const ships = emptyShips();
-      const defenses = emptyDefenses();
-
-      if (cfg.tier === "abandoned") {
-        buildings.metal_mine = 6;
-        buildings.crystal_mine = 5;
-        buildings.deuterium_synthesizer = 3;
-        buildings.solar_plant = 7;
-        debris[coordKey(cfg.coords)] = { metal: 3200 + i * 700, crystal: 1800 + i * 400 };
-      } else if (cfg.tier === "pirate") {
-        techs.weapons_tech = 2;
-        techs.shielding_tech = 2;
-        techs.armour_tech = 2;
-        buildings.metal_mine = 7;
-        buildings.crystal_mine = 6;
-        buildings.solar_plant = 8;
-        buildings.shipyard = 4;
-        ships.light_fighter = 10 + i * 2;
-        ships.small_cargo = 4;
-        defenses.rocket_launcher = 6;
-        defenses.light_laser = 4;
-        debris[coordKey(cfg.coords)] = { metal: 4500, crystal: 2400 };
-      } else {
-        techs.weapons_tech = 5;
-        techs.shielding_tech = 5;
-        techs.armour_tech = 5;
-        buildings.metal_mine = 11;
-        buildings.crystal_mine = 9;
-        buildings.deuterium_synthesizer = 7;
-        buildings.solar_plant = 12;
-        buildings.shipyard = 7;
-        ships.light_fighter = 28;
-        ships.cruiser = 8;
-        ships.battleship = 3;
-        defenses.rocket_launcher = 20;
-        defenses.light_laser = 15;
-        defenses.heavy_laser = 6;
-        defenses.small_shield_dome = 1;
-      }
-
-      const geo = biomeForPosition(cfg.coords.position, i + 7);
-      const planetId = `p_${cfg.id}`;
-      const resources: ResourceBundle =
-        cfg.tier === "abandoned"
-          ? { metal: 9500, crystal: 5800, deuterium: 2200 }
-          : cfg.tier === "pirate"
-            ? { metal: 12500, crystal: 7400, deuterium: 3600 }
-            : { metal: 28000, crystal: 16500, deuterium: 8800 };
-
-      planets[planetId] = {
-        id: planetId,
-        ownerId: cfg.id,
-        ownerName: cfg.name,
-        isNpc: true,
-        name: cfg.planetName,
-        coords: cfg.coords,
-        biome: geo.biome,
-        temperatureMax: geo.tempMax,
-        diameterKm: geo.diameter,
-        fieldsUsed: Object.values(buildings).reduce((a, b) => a + b, 0),
-        fieldsMax: geo.fields,
-        hasMoon: cfg.tier === "imperial",
-        resources,
-        lastResourceUpdateAt: now,
-        buildings,
-        ships,
-        defenses,
-        buildingQueue: null,
-        shipyardQueue: [],
-      };
-
-      players[cfg.id] = {
-        id: cfg.id,
-        commanderName: cfg.name,
-        darkMatter: 0,
-        points: cfg.tier === "imperial" ? 2850 : cfg.tier === "pirate" ? 640 : 190,
-        techs,
-        researchQueue: null,
-        planetIds: [planetId],
-        reports: [],
-      };
+  private normalizeUniverse(raw: PersistedUniverse): void {
+    for (const planet of Object.values(raw.planets)) {
+      planet.buildings = { ...emptyBuildings(), ...(planet.buildings ?? {}) };
+      planet.ships = { ...emptyShips(), ...(planet.ships ?? {}) };
+      planet.defenses = { ...emptyDefenses(), ...(planet.defenses ?? {}) };
     }
+    for (const player of Object.values(raw.players)) {
+      player.techs = { ...emptyTechs(), ...(player.techs ?? {}) };
+      if (typeof player.darkMatter !== "number" || !Number.isFinite(player.darkMatter)) {
+        player.darkMatter = 0;
+      }
+      if (typeof player.honor !== "number" || !Number.isFinite(player.honor)) {
+        player.honor = 0;
+      }
+      player.isNpc = Boolean(player.isNpc);
+      if (player.isNpc) {
+        if (
+          typeof player.economyPoints !== "number" ||
+          typeof player.researchPoints !== "number" ||
+          typeof player.militaryPoints !== "number"
+        ) {
+          const breakdown = pointBreakdown(player.points);
+          player.economyPoints = breakdown.economy;
+          player.researchPoints = breakdown.research;
+          player.militaryPoints = breakdown.military;
+        }
+      }
+    }
+    raw.attackLog = Array.isArray(raw.attackLog) ? raw.attackLog : [];
+    raw.lastNpcAiAt = typeof raw.lastNpcAiAt === "number" ? raw.lastNpcAiAt : Date.now();
+    raw.lastNpcAttackAt =
+      typeof raw.lastNpcAttackAt === "number" ? raw.lastNpcAttackAt : Date.now();
+  }
 
-    return {
-      version: 1,
+  private migrateV1(raw: PersistedUniverse): PersistedUniverse {
+    const npcPlanetIds = new Set<string>();
+    const npcCoords = new Set<string>();
+    for (const planet of Object.values(raw.planets)) {
+      if (planet.isNpc || planet.ownerId.startsWith("npc_")) {
+        npcPlanetIds.add(planet.id);
+        npcCoords.add(coordKey(planet.coords));
+      }
+    }
+    for (const [id, player] of Object.entries(raw.players)) {
+      if (player.planetIds.some((pid) => npcPlanetIds.has(pid)) || id.startsWith("npc_")) {
+        delete raw.players[id];
+      }
+    }
+    for (const pid of npcPlanetIds) delete raw.planets[pid];
+    for (const key of npcCoords) delete raw.debris[key];
+    raw.fleets = raw.fleets.filter((fleet) => Boolean(raw.players[fleet.ownerId]));
+    raw.attackLog = [];
+    raw.version = 2;
+    raw.lastNpcAiAt = Date.now();
+    raw.lastNpcAttackAt = Date.now();
+
+    // Recalcula a pontuação dos jogadores humanos com o novo detalhamento.
+    this.state = raw;
+    for (const player of Object.values(raw.players)) {
+      if (!player.isNpc) {
+        player.honor = 0;
+        this.recalculatePlayerPoints(player);
+      }
+    }
+    this.seedNpcsInto(raw);
+    return raw;
+  }
+
+  private createSeedUniverse(): PersistedUniverse {
+    const state: PersistedUniverse = {
+      version: 2,
       universeSpeed: DEFAULT_UNIVERSE_SPEED,
-      players,
-      planets,
-      debris,
+      players: {},
+      planets: {},
+      debris: {},
       fleets: [],
+      attackLog: [],
+      lastNpcAiAt: Date.now(),
+      lastNpcAttackAt: Date.now(),
     };
+    this.seedNpcsInto(state);
+    return state;
+  }
+
+  private findFreeNpcCoords(
+    state: PersistedUniverse,
+    galaxy: number,
+    system: number,
+    position: number,
+  ): Coordinates {
+    const occupied = new Set(Object.values(state.planets).map((p) => coordKey(p.coords)));
+    let s = Math.max(1, Math.min(MAX_SYSTEMS, system));
+    let p = Math.max(1, Math.min(SLOTS_PER_SYSTEM, position));
+    for (let attempts = 0; attempts < SLOTS_PER_SYSTEM * MAX_SYSTEMS; attempts++) {
+      const coords = { galaxy, system: s, position: p };
+      if (!occupied.has(coordKey(coords))) return coords;
+      p += 1;
+      if (p > SLOTS_PER_SYSTEM) {
+        p = 1;
+        s += 1;
+        if (s > MAX_SYSTEMS) s = 1;
+      }
+    }
+    return { galaxy, system: 1, position: 1 };
+  }
+
+  private seedNpcsInto(state: PersistedUniverse): void {
+    const now = Date.now();
+    const tiers: NpcTier[] = ["abandoned", "pirate", "imperial"];
+    let globalIndex = 0;
+
+    for (const tier of tiers) {
+      const data = NPC_TIER_DATA[tier];
+      const galaxy = tier === "abandoned" ? 1 : tier === "pirate" ? 2 : 3;
+
+      for (let i = 0; i < data.points.length; i++) {
+        const points = data.points[i];
+        const ownerId = `npc_${tier}_${i + 1}`;
+        const name = npcName(data.names, i);
+        const planetName = npcName(data.planetNames, i);
+        const preferredSystem = 1 + Math.floor(i / 2) * 3;
+        const preferredPosition = 2 + ((i * 5) % 14);
+        const coords = this.findFreeNpcCoords(
+          state,
+          galaxy,
+          preferredSystem,
+          preferredPosition,
+        );
+        const techs = emptyTechs();
+        const buildings = emptyBuildings();
+        const ships = emptyShips();
+        const defenses = emptyDefenses();
+        const scale = 1 + Math.floor(i / 3);
+
+        if (tier === "abandoned") {
+          buildings.metal_mine = 5 + Math.floor(i / 2);
+          buildings.crystal_mine = 4 + Math.floor(i / 2);
+          buildings.deuterium_synthesizer = 2 + Math.floor(i / 3);
+          buildings.solar_plant = 6 + Math.floor(i / 2);
+          state.debris[coordKey(coords)] = {
+            metal: 3_200 + i * 700,
+            crystal: 1_800 + i * 400,
+          };
+        } else if (tier === "pirate") {
+          techs.weapons_tech = 2 + Math.floor(i / 2);
+          techs.shielding_tech = 2 + Math.floor(i / 3);
+          techs.armour_tech = 2 + Math.floor(i / 3);
+          buildings.metal_mine = 7 + Math.floor(i / 3);
+          buildings.crystal_mine = 6 + Math.floor(i / 3);
+          buildings.solar_plant = 8 + Math.floor(i / 3);
+          buildings.shipyard = 4 + Math.floor(i / 4);
+          ships.light_fighter = 8 * scale;
+          ships.heavy_fighter = 2 * scale;
+          ships.cruiser = scale;
+          ships.small_cargo = 3 * scale;
+          defenses.rocket_launcher = 8 * scale;
+          defenses.light_laser = 6 * scale;
+        } else {
+          techs.weapons_tech = 5 + Math.floor(i / 2);
+          techs.shielding_tech = 5 + Math.floor(i / 3);
+          techs.armour_tech = 5 + Math.floor(i / 3);
+          buildings.metal_mine = 11 + Math.floor(i / 3);
+          buildings.crystal_mine = 9 + Math.floor(i / 3);
+          buildings.deuterium_synthesizer = 7 + Math.floor(i / 4);
+          buildings.solar_plant = 12 + Math.floor(i / 3);
+          buildings.shipyard = 7 + Math.floor(i / 4);
+          buildings.research_lab = 6 + Math.floor(i / 5);
+          ships.light_fighter = 30 * scale;
+          ships.cruiser = 8 * scale;
+          ships.battleship = 4 * scale;
+          ships.battlecruiser = 2 * scale;
+          defenses.rocket_launcher = 30 * scale;
+          defenses.light_laser = 20 * scale;
+          defenses.heavy_laser = 8 * scale;
+          defenses.small_shield_dome = 1;
+          if (scale >= 3) defenses.large_shield_dome = 1;
+        }
+
+        const geo = biomeForPosition(coords.position, globalIndex + 7);
+        const planetId = `p_${ownerId}`;
+        const resources: ResourceBundle = {
+          metal: Math.floor(5_000 + points * 4),
+          crystal: Math.floor(3_000 + points * 2.5),
+          deuterium: Math.floor(1_500 + points * 1.2),
+        };
+
+        state.planets[planetId] = {
+          id: planetId,
+          ownerId,
+          ownerName: name,
+          isNpc: true,
+          name: planetName,
+          coords,
+          biome: geo.biome,
+          temperatureMax: geo.tempMax,
+          diameterKm: geo.diameter,
+          fieldsUsed: Object.values(buildings).reduce((a, b) => a + b, 0),
+          fieldsMax: Math.max(geo.fields, 120),
+          hasMoon: tier === "imperial",
+          resources,
+          lastResourceUpdateAt: now,
+          buildings,
+          ships,
+          defenses,
+          buildingQueue: null,
+          shipyardQueue: [],
+          npcTier: tier,
+        };
+
+        const breakdown = pointBreakdown(points);
+        state.players[ownerId] = {
+          id: ownerId,
+          commanderName: name,
+          darkMatter: 0,
+          points,
+          techs,
+          researchQueue: null,
+          planetIds: [planetId],
+          reports: [],
+          isNpc: true,
+          honor: 0,
+          economyPoints: breakdown.economy,
+          researchPoints: breakdown.research,
+          militaryPoints: breakdown.military,
+          npcNextAttackAt: now + NPC_PER_NPC_COOLDOWN_MS,
+        };
+        globalIndex++;
+      }
+    }
   }
 
   private schedulePersist(): void {
@@ -331,10 +587,12 @@ export class OgameUniverseStore {
 
   private findFreeHomeworldSlot(): Coordinates {
     const occupied = new Set(Object.values(this.state.planets).map((p) => coordKey(p.coords)));
-    for (let sys = 1; sys <= MAX_SYSTEMS; sys++) {
-      for (const pos of [4, 6, 7, 9, 10, 12, 5, 11, 8, 3, 13, 2, 14, 1, 15]) {
-        const coords = { galaxy: 1, system: sys, position: pos };
-        if (!occupied.has(coordKey(coords))) return coords;
+    for (let gal = 1; gal <= MAX_GALAXIES; gal++) {
+      for (let sys = 1; sys <= MAX_SYSTEMS; sys++) {
+        for (const pos of [4, 6, 7, 9, 10, 12, 5, 11, 8, 3, 13, 2, 14, 1, 15]) {
+          const coords = { galaxy: gal, system: sys, position: pos };
+          if (!occupied.has(coordKey(coords))) return coords;
+        }
       }
     }
     return { galaxy: 1, system: 1, position: 4 };
@@ -402,6 +660,11 @@ export class OgameUniverseStore {
             "Bem-vindo ao Ogamex Pro! Construa sua Mina de Metal, Mina de Cristal e Planta Solar, desbloqueie o Hangar e explore a Galáxia em blocos 3D.",
         },
       ],
+      isNpc: false,
+      honor: 0,
+      economyPoints: 0,
+      researchPoints: 0,
+      militaryPoints: 0,
     };
 
     this.state.planets[planetId] = planet;
@@ -444,7 +707,26 @@ export class OgameUniverseStore {
   }
 
   private recalculatePlayerPoints(player: PlayerEmpireState): void {
-    let spent = 0;
+    const isNpc =
+      player.isNpc || player.planetIds.some((pid) => Boolean(this.state.planets[pid]?.isNpc));
+    if (isNpc) {
+      player.isNpc = true;
+      if (
+        typeof player.economyPoints !== "number" ||
+        typeof player.researchPoints !== "number" ||
+        typeof player.militaryPoints !== "number"
+      ) {
+        const breakdown = pointBreakdown(player.points);
+        player.economyPoints = breakdown.economy;
+        player.researchPoints = breakdown.research;
+        player.militaryPoints = breakdown.military;
+      }
+      return;
+    }
+
+    let buildingSpent = 0;
+    let researchSpent = 0;
+    let militarySpent = 0;
     for (const pid of player.planetIds) {
       const p = this.state.planets[pid];
       if (!p) continue;
@@ -452,21 +734,21 @@ export class OgameUniverseStore {
         const lvl = p.buildings[bId] ?? 0;
         for (let l = 0; l < lvl; l++) {
           const c = getBuildingUpgradeCost(bId, l);
-          spent += c.metal + c.crystal + c.deuterium;
+          buildingSpent += c.metal + c.crystal + c.deuterium;
         }
       }
       for (const sId of SHIP_ORDER) {
         const cnt = p.ships[sId] ?? 0;
         if (cnt > 0) {
           const c = SHIP_DEFS[sId].cost;
-          spent += cnt * (c.metal + c.crystal + c.deuterium);
+          militarySpent += cnt * (c.metal + c.crystal + c.deuterium);
         }
       }
       for (const dId of DEFENSE_ORDER) {
         const cnt = p.defenses[dId] ?? 0;
         if (cnt > 0) {
           const c = DEFENSE_DEFS[dId].cost;
-          spent += cnt * (c.metal + c.crystal + c.deuterium);
+          militarySpent += cnt * (c.metal + c.crystal + c.deuterium);
         }
       }
     }
@@ -474,13 +756,20 @@ export class OgameUniverseStore {
       const lvl = player.techs[tId] ?? 0;
       for (let l = 0; l < lvl; l++) {
         const c = getTechUpgradeCost(tId, l);
-        spent += c.metal + c.crystal + c.deuterium;
+        researchSpent += c.metal + c.crystal + c.deuterium;
       }
     }
-    player.points = Math.max(1, Math.floor(spent / 1000));
+    player.economyPoints = Math.floor(buildingSpent / 1000);
+    player.researchPoints = Math.floor(researchSpent / 1000);
+    player.militaryPoints = Math.floor(militarySpent / 1000);
+    player.points = Math.max(
+      1,
+      Math.floor((buildingSpent + researchSpent + militarySpent) / 1000),
+    );
   }
 
   private pushReport(player: PlayerEmpireState, report: UniverseReport): void {
+    if (player.isNpc) return;
     player.reports.unshift(report);
     if (player.reports.length > 40) {
       player.reports.length = 40;
@@ -556,8 +845,200 @@ export class OgameUniverseStore {
       }
     }
     this.state.fleets = remainingFleets;
+    this.state.attackLog = pruneAttackLog(this.state.attackLog ?? [], now);
+    this.maybeLaunchNpcAttacks(now, affected);
 
     return Array.from(affected);
+  }
+
+  private npcTierOf(player: PlayerEmpireState): NpcTier | null {
+    const planet = player.planetIds
+      .map((pid) => this.state.planets[pid])
+      .find((p) => Boolean(p));
+    if (planet?.npcTier) return planet.npcTier;
+    if (player.id.includes("pirate")) return "pirate";
+    if (player.id.includes("imperial")) return "imperial";
+    if (player.id.includes("abandoned")) return "abandoned";
+    return null;
+  }
+
+  private countNpcAttacksAgainstPlayer(
+    player: PlayerEmpireState,
+    now: number,
+  ): number {
+    const cutoff = now - 24 * 60 * 60 * 1000;
+    const planetIds = new Set(player.planetIds);
+    return (this.state.attackLog ?? []).filter((entry) => {
+      if (entry.at < cutoff) return false;
+      if (!planetIds.has(entry.targetPlanetId)) return false;
+      return Boolean(this.state.players[entry.attackerId]?.isNpc);
+    }).length;
+  }
+
+  private pickNpcAttackShips(planet: PlanetState): Partial<Record<ShipId, number>> {
+    const picked: Partial<Record<ShipId, number>> = {};
+    let combatShips = 0;
+    for (const sId of SHIP_ORDER) {
+      if (!isCombatShip(sId)) continue;
+      const available = planet.ships[sId] ?? 0;
+      if (available <= 0) continue;
+      const count = Math.max(1, Math.floor(available * 0.55));
+      picked[sId] = count;
+      combatShips += count;
+    }
+    return combatShips > 0 ? picked : {};
+  }
+
+  private launchNpcAttack(
+    npc: PlayerEmpireState,
+    targetPlanet: PlanetState,
+    targetPlayer: PlayerEmpireState,
+    now: number,
+  ): boolean {
+    const origin = npc.planetIds
+      .map((pid) => this.state.planets[pid])
+      .find((p): p is PlanetState => Boolean(p));
+    if (!origin) return false;
+
+    const ships = this.pickNpcAttackShips(origin);
+    const totalShips = Object.values(ships).reduce((a, b) => a + (b ?? 0), 0);
+    if (totalShips <= 0) return false;
+
+    const metrics = computeFlightMetrics(
+      ships,
+      origin.coords,
+      targetPlanet.coords,
+      npc.techs,
+      100,
+      this.state.universeSpeed,
+    );
+
+    for (const [sId, count] of Object.entries(ships) as [ShipId, number][]) {
+      origin.ships[sId] = Math.max(0, (origin.ships[sId] ?? 0) - count);
+    }
+    origin.resources.deuterium = Math.max(0, origin.resources.deuterium - metrics.fuel);
+
+    const fleet: FleetMission = {
+      id: `flt_${nodeCrypto.randomBytes(5).toString("hex")}`,
+      ownerId: npc.id,
+      ownerName: npc.commanderName,
+      mission: "attack",
+      originPlanetId: origin.id,
+      originCoords: { ...origin.coords },
+      originName: origin.name,
+      targetCoords: { ...targetPlanet.coords },
+      targetPlanetId: targetPlanet.id,
+      targetName: targetPlanet.name,
+      ships,
+      cargo: { metal: 0, crystal: 0, deuterium: 0 },
+      fuelUsed: metrics.fuel,
+      departedAt: now,
+      arrivalAt: now + metrics.durationMs,
+      returnAt: null,
+      phase: "outbound",
+    };
+    this.state.fleets.push(fleet);
+
+    this.state.attackLog = this.state.attackLog ?? [];
+    this.state.attackLog.push({
+      attackerId: npc.id,
+      targetPlanetId: targetPlanet.id,
+      at: now,
+    });
+    npc.npcNextAttackAt = now + NPC_PER_NPC_COOLDOWN_MS;
+
+    const etaSeconds = Math.max(1, Math.round(metrics.durationMs / 1000));
+    this.pushReport(targetPlayer, {
+      id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
+      kind: "alert",
+      title: `Frota hostil detectada — ${npc.commanderName}`,
+      createdAt: now,
+      read: false,
+      coords: { ...targetPlanet.coords },
+      summary: `${npc.commanderName} partiu de ${formatCoords(origin.coords)} rumo a ${targetPlanet.name}. Chegada em ~${etaSeconds}s. Reforce as defesas!`,
+    });
+    return true;
+  }
+
+  private maybeLaunchNpcAttacks(now: number, affected: Set<string>): void {
+    const lastCheck = this.state.lastNpcAiAt ?? 0;
+    if (!lastCheck) {
+      this.state.lastNpcAiAt = now;
+      return;
+    }
+    if (now - lastCheck < NPC_AI_INTERVAL_MS) return;
+    this.state.lastNpcAiAt = now;
+
+    const lastAttack = this.state.lastNpcAttackAt ?? 0;
+    if (now - lastAttack < NPC_ATTACK_INTERVAL_MS) return;
+
+    const humans = Object.values(this.state.players).filter(
+      (p) => !p.isNpc && p.planetIds.length > 0,
+    );
+    if (humans.length === 0) return;
+
+    const incomingNpcTargets = new Set(
+      this.state.fleets
+        .filter(
+          (f) =>
+            f.phase === "outbound" &&
+            f.mission === "attack" &&
+            Boolean(this.state.players[f.ownerId]?.isNpc),
+        )
+        .map((f) => this.state.planets[f.targetPlanetId ?? ""]?.ownerId)
+        .filter((ownerId): ownerId is string => Boolean(ownerId)),
+    );
+
+    const npcs = Object.values(this.state.players).filter((p) => {
+      if (!p.isNpc) return false;
+      const tier = this.npcTierOf(p);
+      return tier === "pirate" || tier === "imperial";
+    });
+
+    for (const human of humans) {
+      if (incomingNpcTargets.has(human.id)) continue;
+      if (this.countNpcAttacksAgainstPlayer(human, now) >= NPC_MAX_ATTACKS_PER_PLAYER_PER_DAY) {
+        continue;
+      }
+
+      let best: {
+        npc: PlayerEmpireState;
+        planet: PlanetState;
+        score: number;
+      } | null = null;
+
+      for (const npc of npcs) {
+        if (npc.npcNextAttackAt && now < npc.npcNextAttackAt) continue;
+        if (npc.planetIds.length === 0) continue;
+        const tier = this.npcTierOf(npc);
+        if (!tier || tier === "abandoned") continue;
+        if (human.points < npcAttackerFloor(tier)) continue;
+        if (!isWithinNoobBand(npc.points, human.points)) continue;
+
+        for (const pid of human.planetIds) {
+          const planet = this.state.planets[pid];
+          if (!planet) continue;
+          if (isBashingBlocked(this.state.attackLog ?? [], npc.id, planet.id, now)) continue;
+          const loot =
+            planet.resources.metal + planet.resources.crystal + planet.resources.deuterium;
+          if (loot < NPC_MIN_LOOT_VALUE) continue;
+          const score = loot + Math.random() * 500;
+          if (!best || score > best.score) {
+            best = { npc, planet, score };
+          }
+        }
+      }
+
+      if (!best) continue;
+
+      const launched = this.launchNpcAttack(best.npc, best.planet, human, now);
+      if (launched) {
+        this.state.lastNpcAttackAt = now;
+        affected.add(best.npc.id);
+        affected.add(human.id);
+        return;
+      }
+    }
   }
 
   private findPlanetAtCoords(coords: Coordinates): PlanetState | null {
@@ -926,6 +1407,36 @@ export class OgameUniverseStore {
       if (defender) this.recalculatePlayerPoints(defender);
       this.recalculatePlayerPoints(attacker);
 
+      const destroyedDefenderValue =
+        combat.defenderLosses.metal +
+        combat.defenderLosses.crystal +
+        combat.defenderLosses.deuterium;
+      const destroyedAttackerValue =
+        combat.attackerLosses.metal +
+        combat.attackerLosses.crystal +
+        combat.attackerLosses.deuterium;
+
+      if (!attacker.isNpc) {
+        const delta = combatHonorDelta({
+          role: "attacker",
+          outcome: combat.outcome,
+          attackerPoints: attacker.points,
+          defenderPoints: defender?.points ?? target.resources.metal,
+          destroyedValue: destroyedDefenderValue,
+        });
+        attacker.honor = (attacker.honor ?? 0) + delta;
+      }
+      if (defender && !defender.isNpc) {
+        const delta = combatHonorDelta({
+          role: "defender",
+          outcome: combat.outcome,
+          attackerPoints: attacker.points,
+          defenderPoints: defender.points,
+          destroyedValue: destroyedAttackerValue,
+        });
+        defender.honor = (defender.honor ?? 0) + delta;
+      }
+
       const outcomeText =
         combat.outcome === "attacker_win"
           ? "Vitória do Atacante!"
@@ -1263,7 +1774,11 @@ export class OgameUniverseStore {
     };
   }
 
-  getSnapshot(playerId: string, requestedSystem?: number): OgameClientSnapshot {
+  getSnapshot(
+    playerId: string,
+    requestedSystem?: number,
+    requestedGalaxy?: number,
+  ): OgameClientSnapshot {
     const now = Date.now();
     const player = this.ensurePlayer(playerId);
     this.advanceUniverse(now);
@@ -1282,7 +1797,44 @@ export class OgameUniverseStore {
       }));
 
     const sys = requestedSystem ?? planets[0]?.coords.system ?? 1;
-    const activeSystem = this.getGalaxySystemView(playerId, 1, sys);
+    const gal = requestedGalaxy ?? planets[0]?.coords.galaxy ?? 1;
+    const activeSystem = this.getGalaxySystemView(playerId, gal, sys);
+
+    const playerPlanetIds = new Set(player.planetIds);
+    const incomingFleets: IncomingFleetView[] = this.state.fleets
+      .filter(
+        (f) =>
+          f.phase === "outbound" &&
+          f.mission === "attack" &&
+          f.ownerId !== playerId &&
+          Boolean(f.targetPlanetId && playerPlanetIds.has(f.targetPlanetId)),
+      )
+      .map((f) => ({
+        id: f.id,
+        ownerId: f.ownerId,
+        ownerName: f.ownerName,
+        originCoords: { ...f.originCoords },
+        targetCoords: { ...f.targetCoords },
+        targetPlanetId: f.targetPlanetId,
+        targetName: f.targetName,
+        arrivalAt: f.arrivalAt,
+        mission: f.mission,
+        totalShips: Object.values(f.ships).reduce((a, b) => a + (b ?? 0), 0),
+        isNpc: Boolean(this.state.players[f.ownerId]?.isNpc),
+      }))
+      .sort((a, b) => a.arrivalAt - b.arrivalAt);
+
+    const rankings: RankingEntry[] = Object.values(this.state.players).map((p) => ({
+      id: p.id,
+      commanderName: p.commanderName,
+      isNpc: Boolean(p.isNpc),
+      points: p.points,
+      economyPoints: p.economyPoints ?? 0,
+      researchPoints: p.researchPoints ?? 0,
+      militaryPoints: p.militaryPoints ?? 0,
+      honor: p.honor ?? 0,
+      honorTitle: honorTitle(p.honor ?? 0),
+    }));
 
     return {
       serverTime: now,
@@ -1297,10 +1849,15 @@ export class OgameUniverseStore {
       galaxyFleets: this.state.fleets
         .filter(
           (f) =>
-            f.originCoords.system === activeSystem.system ||
-            f.targetCoords.system === activeSystem.system,
+            (f.originCoords.galaxy === activeSystem.galaxy &&
+              f.originCoords.system === activeSystem.system) ||
+            (f.targetCoords.galaxy === activeSystem.galaxy &&
+              f.targetCoords.system === activeSystem.system),
         )
         .map((f) => this.toGalaxyFleetView(f, playerId)),
+      incomingFleets,
+      rankings,
+      protection: noobProtectionStatus(player.points),
     };
   }
 
@@ -1525,17 +2082,32 @@ export class OgameUniverseStore {
     }
     if (totalShips <= 0) return { ok: false, error: "Selecione ao menos uma nave." };
 
-    const g = 1;
+    const g = Math.max(1, Math.min(MAX_GALAXIES, Math.trunc(targetCoords.galaxy || origin.coords.galaxy)));
     const s = Math.max(1, Math.min(MAX_SYSTEMS, Math.trunc(targetCoords.system || origin.coords.system)));
     const p =
       mission === "expedition"
-        ? 16
+        ? EXPEDITION_POSITION
         : Math.max(1, Math.min(SLOTS_PER_SYSTEM, Math.trunc(targetCoords.position || 1)));
     const cleanTarget: Coordinates = { galaxy: g, system: s, position: p };
 
     const targetPlanet = mission === "expedition" ? null : this.findPlanetAtCoords(cleanTarget);
     if (mission === "attack" && targetPlanet?.ownerId === playerId) {
       return { ok: false, error: "Você não pode atacar seu próprio planeta." };
+    }
+    if (mission === "attack" && targetPlanet) {
+      const targetOwner = this.state.players[targetPlanet.ownerId];
+      if (targetOwner && !isWithinNoobBand(player.points, targetOwner.points)) {
+        return {
+          ok: false,
+          error: `Noob Protection: alvo fora da faixa (você ${player.points} pts, alvo ${targetOwner.points} pts).`,
+        };
+      }
+      if (isBashingBlocked(this.state.attackLog ?? [], playerId, targetPlanet.id, now)) {
+        return {
+          ok: false,
+          error: "Limite de bashing atingido: 6 ataques por planeta a cada 24h.",
+        };
+      }
     }
     if (mission === "deploy" && (!targetPlanet || targetPlanet.ownerId !== playerId)) {
       return { ok: false, error: "Transferir só pode ser enviado para outra colônia sua." };
@@ -1605,6 +2177,14 @@ export class OgameUniverseStore {
     };
 
     this.state.fleets.push(fleet);
+    if (mission === "attack" && targetPlanet) {
+      this.state.attackLog = this.state.attackLog ?? [];
+      this.state.attackLog.push({
+        attackerId: playerId,
+        targetPlanetId: targetPlanet.id,
+        at: now,
+      });
+    }
     this.schedulePersist();
     return { ok: true, fleet };
   }

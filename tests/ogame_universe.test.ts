@@ -4,6 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { OgameUniverseStore } from "../src/ogame_universe.ts";
+import { GALAXY_COUNT, SYSTEMS_PER_GALAXY } from "../src/shared/ogame_catalog.ts";
+import {
+  combatHonorDelta,
+  honorTitle,
+  isWithinNoobBand,
+  noobProtectionStatus,
+} from "../src/shared/ogame_protection.ts";
 
 type StoreInternals = { state: any };
 
@@ -39,6 +46,24 @@ function homePlanet(store: OgameUniverseStore, playerId: string) {
 
 const ABANDONED_TARGET = { galaxy: 1, system: 1, position: 5 };
 
+function abandonedTarget(store: OgameUniverseStore): {
+  planet: any;
+  owner: any;
+  coords: { galaxy: number; system: number; position: number };
+} {
+  const state = stateOf(store);
+  const planet = Object.values(state.planets).find(
+    (p: any) => p.npcTier === "abandoned",
+  ) as any;
+  assert.ok(planet, "expected a seeded abandoned NPC");
+  const owner = state.players[planet.ownerId];
+  return { planet, owner, coords: planet.coords };
+}
+
+function alignPointsForAttack(store: OgameUniverseStore, player: any, ownerPoints: number): void {
+  player.points = ownerPoints;
+}
+
 test("combat distributes shots only among living targets", () => {
   const { store, cleanup } = makeStore();
   try {
@@ -69,11 +94,13 @@ test("attack on an abandoned NPC resolves, loots and returns", () => {
   try {
     const { player, planet } = homePlanet(store, "player_attack");
     planet.ships.light_fighter = 40;
+    const target = abandonedTarget(store);
+    alignPointsForAttack(store, player, target.owner.points);
 
     const res = store.dispatchFleet(
       player.id,
       planet.id,
-      ABANDONED_TARGET,
+      target.coords,
       "attack",
       { light_fighter: 40 },
       { metal: 0, crystal: 0, deuterium: 0 },
@@ -101,11 +128,13 @@ test("recall cannot dodge an arrival that is already due", () => {
   try {
     const { player, planet } = homePlanet(store, "player_recall");
     planet.ships.light_fighter = 10;
+    const target = abandonedTarget(store);
+    alignPointsForAttack(store, player, target.owner.points);
 
     const res = store.dispatchFleet(
       player.id,
       planet.id,
-      ABANDONED_TARGET,
+      target.coords,
       "attack",
       { light_fighter: 10 },
       { metal: 0, crystal: 0, deuterium: 0 },
@@ -134,11 +163,12 @@ test("espionage requires at least one probe", () => {
     const { player, planet } = homePlanet(store, "player_spy");
     planet.ships.light_fighter = 1;
     planet.ships.espionage_probe = 1;
+    const target = abandonedTarget(store);
 
     const withoutProbe = store.dispatchFleet(
       player.id,
       planet.id,
-      ABANDONED_TARGET,
+      target.coords,
       "espionage",
       { light_fighter: 1 },
       { metal: 0, crystal: 0, deuterium: 0 },
@@ -149,7 +179,7 @@ test("espionage requires at least one probe", () => {
     const withProbe = store.dispatchFleet(
       player.id,
       planet.id,
-      ABANDONED_TARGET,
+      target.coords,
       "espionage",
       { espionage_probe: 1 },
       { metal: 0, crystal: 0, deuterium: 0 },
@@ -237,6 +267,184 @@ test("universe speed only accepts supported values", () => {
     assert.equal(store.setUniverseSpeed(999).speed, 60);
     assert.equal(store.setUniverseSpeed(Number.NaN).speed, 60);
     assert.equal(store.setUniverseSpeed(0).speed, 60);
+  } finally {
+    cleanup();
+  }
+});
+
+test("seed creates 3 galaxies with 40 NPCs and a full ranking", () => {
+  const { store, cleanup } = makeStore();
+  try {
+    const player = store.ensurePlayer("player_seed");
+    const state = stateOf(store);
+    const npcs = Object.values(state.players).filter((p: any) => p.isNpc) as any[];
+
+    assert.equal(npcs.length, 40);
+    assert.equal(npcs.filter((p) => p.id.includes("abandoned")).length, 14);
+    assert.equal(npcs.filter((p) => p.id.includes("pirate")).length, 13);
+    assert.equal(npcs.filter((p) => p.id.includes("imperial")).length, 13);
+    assert.equal(GALAXY_COUNT, 3);
+    assert.ok(SYSTEMS_PER_GALAXY >= 99);
+
+    const snapshot = store.getSnapshot(player.id, 1, 3);
+    assert.equal(snapshot.activeSystem.galaxy, 3);
+    assert.equal(snapshot.activeSystem.slots.length, 15);
+    assert.ok(snapshot.rankings.length >= 41);
+    assert.ok(snapshot.rankings.some((entry) => entry.id === player.id));
+    assert.ok(snapshot.rankings.some((entry) => entry.isNpc && entry.points > 0));
+  } finally {
+    cleanup();
+  }
+});
+
+test("noob protection blocks farming far outside the point band", () => {
+  const { store, cleanup } = makeStore();
+  try {
+    const { player: small, planet: smallHome } = homePlanet(store, "player_small");
+    const { player: big, planet: bigHome } = homePlanet(store, "player_big");
+    smallHome.ships.light_fighter = 5;
+    small.points = 100;
+    big.points = 1_000_000;
+
+    const blocked = store.dispatchFleet(
+      small.id,
+      smallHome.id,
+      bigHome.coords,
+      "attack",
+      { light_fighter: 5 },
+      { metal: 0, crystal: 0, deuterium: 0 },
+      100,
+    );
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) assert.match(blocked.error, /Noob Protection/);
+
+    small.points = 1_000;
+    big.points = 4_000;
+    const allowed = store.dispatchFleet(
+      small.id,
+      smallHome.id,
+      bigHome.coords,
+      "attack",
+      { light_fighter: 5 },
+      { metal: 0, crystal: 0, deuterium: 0 },
+      100,
+    );
+    assert.equal(allowed.ok, true);
+  } finally {
+    cleanup();
+  }
+});
+
+test("bashing limit blocks the seventh attack on the same planet in 24h", () => {
+  const { store, cleanup } = makeStore();
+  try {
+    const { player: attacker, planet: attackerHome } = homePlanet(store, "player_bash_a");
+    const { player: defender, planet: defenderHome } = homePlanet(store, "player_bash_b");
+    attackerHome.ships.light_fighter = 5;
+    attacker.points = 1_000;
+    defender.points = 4_000;
+
+    const state = stateOf(store);
+    const now = Date.now();
+    state.attackLog = Array.from({ length: 6 }, () => ({
+      attackerId: attacker.id,
+      targetPlanetId: defenderHome.id,
+      at: now,
+    }));
+
+    const res = store.dispatchFleet(
+      attacker.id,
+      attackerHome.id,
+      defenderHome.coords,
+      "attack",
+      { light_fighter: 5 },
+      { metal: 0, crystal: 0, deuterium: 0 },
+      100,
+    );
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /bashing/i);
+  } finally {
+    cleanup();
+  }
+});
+
+test("noob protection and honor use the official 1:5 / 1:10 bands", () => {
+  assert.equal(isWithinNoobBand(1_000, 5_000), true);
+  assert.equal(isWithinNoobBand(1_000, 5_001), false);
+  assert.equal(isWithinNoobBand(5_000, 1_000), true);
+
+  assert.equal(noobProtectionStatus(100).factor, 5);
+  assert.equal(noobProtectionStatus(50_000).factor, 5);
+  assert.equal(noobProtectionStatus(50_001).factor, 10);
+  assert.equal(noobProtectionStatus(500_000).factor, 10);
+  assert.equal(noobProtectionStatus(500_001).active, false);
+
+  assert.equal(honorTitle(15_000), "Grande Imperador");
+  assert.equal(honorTitle(-20_000), "Rei Bandido");
+
+  const goodAttack = combatHonorDelta({
+    role: "attacker",
+    outcome: "attacker_win",
+    attackerPoints: 1_000,
+    defenderPoints: 1_000,
+    destroyedValue: 1_000_000,
+  });
+  assert.ok(goodAttack > 0);
+
+  const farm = combatHonorDelta({
+    role: "attacker",
+    outcome: "attacker_win",
+    attackerPoints: 10_000,
+    defenderPoints: 100,
+    destroyedValue: 1_000_000,
+  });
+  assert.ok(farm < 0);
+
+  const defense = combatHonorDelta({
+    role: "defender",
+    outcome: "defender_win",
+    attackerPoints: 1_000,
+    defenderPoints: 1_000,
+    destroyedValue: 1_000_000,
+  });
+  assert.ok(defense > 0);
+  const defenseLoss = combatHonorDelta({
+    role: "defender",
+    outcome: "attacker_win",
+    attackerPoints: 1_000,
+    defenderPoints: 1_000,
+    destroyedValue: 1_000_000,
+  });
+  assert.equal(defenseLoss, 0);
+});
+
+test("NPC attack creates an inbound fleet and an alert report", () => {
+  const { store, cleanup } = makeStore();
+  try {
+    const human = store.ensurePlayer("player_npc_alert");
+    const state = stateOf(store);
+    const humanPlanet = state.planets[human.planetIds[0]];
+    const pirate = (Object.values(state.players) as any[]).find(
+      (p) => p.isNpc && p.id.includes("pirate"),
+    );
+    assert.ok(pirate);
+
+    human.points = pirate.points;
+    pirate.npcNextAttackAt = 0;
+    const launched = (store as any).launchNpcAttack(
+      pirate,
+      humanPlanet,
+      human,
+      Date.now(),
+    );
+    assert.equal(launched, true);
+
+    const fleet = state.fleets.find(
+      (f: any) => f.ownerId === pirate.id && f.targetPlanetId === humanPlanet.id,
+    );
+    assert.ok(fleet, "expected an inbound NPC fleet");
+    assert.equal(fleet.phase, "outbound");
+    assert.ok(human.reports.some((r: any) => r.kind === "alert"));
   } finally {
     cleanup();
   }

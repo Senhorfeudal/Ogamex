@@ -7,6 +7,7 @@ import { createServer as createViteServer } from "vite";
 import { type AppEnv, resolveRuntimeEnv } from "./src/env_types";
 import { MultiplayerHub } from "./src/multiplayer_hub";
 import { OgameUniverseStore } from "./src/ogame_universe";
+import { GALAXY_COUNT, SYSTEMS_PER_GALAXY } from "./src/shared/ogame_catalog";
 import {
   buildSecurityHeaders,
   readBoundedJsonBody,
@@ -175,7 +176,24 @@ function parseSystemParam(raw: string | null): number | undefined {
   if (!raw) return undefined;
   const n = Number(raw);
   if (!Number.isFinite(n)) return undefined;
-  return Math.max(1, Math.min(5, Math.trunc(n)));
+  return Math.max(1, Math.min(SYSTEMS_PER_GALAXY, Math.trunc(n)));
+}
+
+function parseGalaxyParam(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return undefined;
+  return Math.max(1, Math.min(GALAXY_COUNT, Math.trunc(n)));
+}
+
+function snapshotForRequest(
+  universeStore: OgameUniverseStore,
+  playerId: string,
+  body: Record<string, unknown>,
+) {
+  const sys = parseSystemParam(typeof body.system === "number" ? String(body.system) : null);
+  const gal = parseGalaxyParam(typeof body.galaxy === "number" ? String(body.galaxy) : null);
+  return universeStore.getSnapshot(playerId, sys, gal);
 }
 
 export async function startServer(customPort?: number) {
@@ -213,7 +231,8 @@ export async function startServer(customPort?: number) {
         }
         const id = await resolveVisitorIdentity(request, env);
         const sys = parseSystemParam(reqUrl.searchParams.get("system"));
-        const snapshot = universeStore.getSnapshot(id.cookieId, sys);
+        const gal = parseGalaxyParam(reqUrl.searchParams.get("galaxy"));
+        const snapshot = universeStore.getSnapshot(id.cookieId, sys, gal);
         return jsonResponse(
           request,
           {
@@ -231,7 +250,7 @@ export async function startServer(customPort?: number) {
           return jsonResponse(request, { ok: false, error: "Method not allowed." }, 405);
         }
         const id = await resolveVisitorIdentity(request, env);
-        const galaxy = Math.max(1, Math.min(1, Math.trunc(Number(reqUrl.searchParams.get("galaxy") || 1))));
+        const galaxy = parseGalaxyParam(reqUrl.searchParams.get("galaxy")) ?? 1;
         const system = parseSystemParam(reqUrl.searchParams.get("system")) ?? 1;
         const view = universeStore.getGalaxySystemView(id.cookieId, galaxy, system);
         return jsonResponse(
@@ -268,7 +287,8 @@ export async function startServer(customPort?: number) {
           return jsonResponse(request, { ok: false, error: res.error }, 400);
         }
         const sys = parseSystemParam(typeof body.system === "number" ? String(body.system) : null);
-        const snapshot = universeStore.getSnapshot(id.cookieId, sys);
+        const gal = parseGalaxyParam(typeof body.galaxy === "number" ? String(body.galaxy) : null);
+        const snapshot = universeStore.getSnapshot(id.cookieId, sys, gal);
         return jsonResponse(
           request,
           { ok: true, ...snapshot, visitorToken: id.visitorToken },
@@ -292,7 +312,7 @@ export async function startServer(customPort?: number) {
         }
         const speed = Number(parsed.data.speed);
         universeStore.setUniverseSpeed(speed);
-        const snapshot = universeStore.getSnapshot(id.cookieId);
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
         return jsonResponse(
           request,
           { ok: true, ...snapshot, visitorToken: id.visitorToken },
@@ -320,7 +340,7 @@ export async function startServer(customPort?: number) {
         if (!res.ok) {
           return jsonResponse(request, { ok: false, error: res.error }, 400);
         }
-        const snapshot = universeStore.getSnapshot(id.cookieId);
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
         return jsonResponse(
           request,
           { ok: true, ...snapshot, visitorToken: id.visitorToken },
@@ -348,7 +368,7 @@ export async function startServer(customPort?: number) {
         if (!res.ok) {
           return jsonResponse(request, { ok: false, error: res.error }, 400);
         }
-        const snapshot = universeStore.getSnapshot(id.cookieId);
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
         return jsonResponse(
           request,
           { ok: true, ...snapshot, visitorToken: id.visitorToken },
@@ -381,7 +401,7 @@ export async function startServer(customPort?: number) {
         if (!res.ok) {
           return jsonResponse(request, { ok: false, error: res.error }, 400);
         }
-        const snapshot = universeStore.getSnapshot(id.cookieId);
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
         return jsonResponse(
           request,
           { ok: true, ...snapshot, visitorToken: id.visitorToken },
@@ -415,8 +435,8 @@ export async function startServer(customPort?: number) {
             ? (body.targetCoords as Record<string, unknown>)
             : {};
         const targetCoords = {
-          galaxy: 1,
-          system: Math.max(1, Math.min(5, Math.trunc(Number(rawCoords.system) || 1))),
+          galaxy: Math.max(1, Math.min(GALAXY_COUNT, Math.trunc(Number(rawCoords.galaxy) || 1))),
+          system: Math.max(1, Math.min(SYSTEMS_PER_GALAXY, Math.trunc(Number(rawCoords.system) || 1))),
           position: Math.max(1, Math.min(16, Math.trunc(Number(rawCoords.position) || 1))),
         };
 
@@ -442,7 +462,11 @@ export async function startServer(customPort?: number) {
         if (!res.ok) {
           return jsonResponse(request, { ok: false, error: res.error }, 400);
         }
-        const snapshot = universeStore.getSnapshot(id.cookieId, targetCoords.system);
+        const snapshot = universeStore.getSnapshot(
+          id.cookieId,
+          targetCoords.system,
+          targetCoords.galaxy,
+        );
         return jsonResponse(
           request,
           { ok: true, ...snapshot, visitorToken: id.visitorToken },
@@ -469,7 +493,7 @@ export async function startServer(customPort?: number) {
         if (!res.ok) {
           return jsonResponse(request, { ok: false, error: res.error }, 400);
         }
-        const snapshot = universeStore.getSnapshot(id.cookieId);
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
         return jsonResponse(
           request,
           { ok: true, ...snapshot, visitorToken: id.visitorToken },
@@ -487,8 +511,12 @@ export async function startServer(customPort?: number) {
           return jsonResponse(request, { ok: false, error: csrfErr }, 403);
         }
         const id = await resolveVisitorIdentity(request, env);
+        const parsed = await readBoundedJsonBody(request, 4_096);
+        if (!parsed.ok) {
+          return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status);
+        }
         universeStore.markReportsRead(id.cookieId);
-        const snapshot = universeStore.getSnapshot(id.cookieId);
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
         return jsonResponse(
           request,
           { ok: true, ...snapshot, visitorToken: id.visitorToken },
@@ -516,7 +544,7 @@ export async function startServer(customPort?: number) {
         if (!res.ok) {
           return jsonResponse(request, { ok: false, error: res.error }, 400);
         }
-        const snapshot = universeStore.getSnapshot(id.cookieId);
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
         return jsonResponse(
           request,
           { ok: true, message: res.message, ...snapshot, visitorToken: id.visitorToken },
