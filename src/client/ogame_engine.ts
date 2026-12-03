@@ -231,6 +231,7 @@ export class OgameVoxelEngine {
   private galaxyAnimatedGroups: Array<THREE.Group & { userData: { animate?: ((t: number) => void) | null } }> = [];
   private patrolShips: PatrolShipEntry[] = [];
   private planetMoon: THREE.Group | null = null;
+  private backgroundPlanet: THREE.Group | null = null;
   private shieldDomeMesh: THREE.Mesh | null = null;
   private resourceRingMesh: THREE.Mesh | null = null;
   private resourceRingMat: THREE.MeshStandardMaterial | null = null;
@@ -389,6 +390,7 @@ export class OgameVoxelEngine {
     this.galaxyRoot.add(this.starLight);
 
     this.buildStarField();
+    this.buildBackgroundPlanet();
 
     this.planetRoot.add(this.planetScaleGroup);
     this.scene.add(this.planetRoot);
@@ -486,6 +488,21 @@ export class OgameVoxelEngine {
     mat.userData.ownMaterial = true;
     this.starField = new THREE.Points(geo, mat);
     this.scene.add(this.starField);
+  }
+
+  private buildBackgroundPlanet(): void {
+    const group = buildCreationGroup(buildPlanetSphereBlueprint("crystal", true), {
+      seed: 991,
+    });
+    group.position.set(-78, 34, -104);
+    group.scale.setScalar(0.55);
+    group.rotation.set(0.22, -0.6, 0.14);
+    group.traverse((obj) => {
+      obj.castShadow = false;
+      obj.receiveShadow = false;
+    });
+    this.scene.add(group);
+    this.backgroundPlanet = group;
   }
 
   private buildPlaceholderPlanet(): void {
@@ -1057,6 +1074,7 @@ export class OgameVoxelEngine {
   setViewMode(mode: ViewMode): void {
     if (this.viewMode === mode) return;
     this.viewMode = mode;
+    if (this.backgroundPlanet) this.backgroundPlanet.visible = mode === "planet";
 
     if (mode === "galaxy") {
       if (this.cameraMode === "walk") {
@@ -1523,6 +1541,10 @@ export class OgameVoxelEngine {
         this.planetMoon.rotation.y = tSec * 0.2;
       }
 
+      if (this.backgroundPlanet) {
+        this.backgroundPlanet.rotation.y = -0.6 + tSec * 0.008;
+      }
+
       if (this.shieldDomeMesh) {
         this.shieldDomeMesh.rotation.y = tSec * 0.06;
       }
@@ -1626,6 +1648,11 @@ export class OgameVoxelEngine {
     if (this.starField) {
       disposeGroupTree(this.starField);
       this.starField = null;
+    }
+    if (this.backgroundPlanet) {
+      disposeGroupTree(this.backgroundPlanet);
+      this.scene.remove(this.backgroundPlanet);
+      this.backgroundPlanet = null;
     }
     if (this.envTexture) {
       this.envTexture.dispose();

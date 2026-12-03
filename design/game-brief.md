@@ -39,6 +39,7 @@ verified-by: pending author confirmation
 ## Look and references
 
 - Look: diorama espacial 3D em voxels; planeta-esfera com biomas terrano, oceânico, vulcânico, glacial, desértico e cristalino; construções, naves e defesas em blocos; fundo azul-noite, ciano para seleção/energia, âmbar para recursos/pontos, verde para sucesso, vermelho para perigo, roxo para matéria negra; tipografia Oxanium (títulos) + Plus Jakarta Sans (corpo) + JetBrains Mono (números). Detalhe assinatura: o globo cresce conforme os estoques e os prédios de nível ≥1 aparecem e ficam clicáveis. *(inferred (strong))*
+- Detalhe aprovado: planeta cristalino com anéis ao fundo da cena 3D do planeta, decorativo, sem interação, com giro lento e visível apenas no modo planeta. *(you said: “Planeta ao fundo aprovado”)*
 - References: OGame (economia, filas, frotas, relatórios, Noob Protection, ranking), Star Wars (naves, Death Star, impérios), Minecraft/dioramas voxel (o planeta lido em blocos).
 - View: 3D · Camera: orbital; arrastar para girar, roda/pinça para zoom; visão de planeta e de galáxia. *(inferred (strong))*
 
@@ -64,6 +65,7 @@ A ameaça NPC existe: piratas e impérios lançam frotas contra jogadores dentro
 ## Features
 
 - [x] Planeta 3D voxel + galáxia 3D
+- [x] Planeta decorativo ao fundo na visão 3D (cristal com anéis, giro lento)
 - [x] Economia, construção e pesquisa
 - [x] Hangar, defesas e frotas
 - [x] Combate, NPCs, colonização e expedições
