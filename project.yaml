@@ -1,0 +1,40 @@
+# CCGS project configuration — single source of truth for project settings.
+# Schema: .claude/docs/effects-map.md (## <key> sections). Do not open it whole.
+
+schema_version: 1
+
+framework:
+  version: "1.4.1"
+  last_upgraded: "2026-12-02"
+
+project:
+  name: "Ogamex Pro"
+
+engine:
+  name: "Web"
+  version: "8.4.1"          # Vite instalado em node_modules; package.json pede ^8.3.0
+  language: "TypeScript"
+  code_root: "src"
+  test_root: "tests"
+
+specialists:
+  code: "lead-programmer"
+  shader: "lead-programmer"
+  ui: "lead-programmer"
+  additional: []
+
+naming:
+  classes: PascalCase
+  variables: camelCase
+  constants: SCREAMING_SNAKE
+  signals: on_event_name
+  files: snake_case
+  scenes: snake_case
+
+commands:
+  build: "npm run build"
+  test: "npm test"
+  run: "npm run dev"
+  smoke: "npm run build"
+  lint: "npm run lint"       # project extra: type check (tsc --noEmit)
+  start: "npm start"         # project extra: production server
