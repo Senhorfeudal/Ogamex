@@ -27,8 +27,38 @@ import type {
 } from "./src/types";
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT) || 3000;
-const HOST = process.env.HOST?.trim() || "0.0.0.0";
+
+function resolveServerPort(): number {
+  const portIdx = process.argv.indexOf("--port");
+  if (portIdx !== -1 && process.argv[portIdx + 1]) {
+    const val = Number(process.argv[portIdx + 1]);
+    if (!Number.isNaN(val) && val > 0) return val;
+  }
+  if (process.env.DEFAULT_APP_PORT) {
+    const val = Number(process.env.DEFAULT_APP_PORT);
+    if (!Number.isNaN(val) && val > 0) return val;
+  }
+  if (process.env.APP_PORT) {
+    const val = Number(process.env.APP_PORT);
+    if (!Number.isNaN(val) && val > 0) return val;
+  }
+  if (process.env.PORT && process.env.PORT !== "8080") {
+    const val = Number(process.env.PORT);
+    if (!Number.isNaN(val) && val > 0) return val;
+  }
+  return 3000;
+}
+
+function resolveServerHost(): string {
+  const hostIdx = process.argv.indexOf("--host");
+  if (hostIdx !== -1 && process.argv[hostIdx + 1]) {
+    return process.argv[hostIdx + 1].trim();
+  }
+  return process.env.HOST?.trim() || "0.0.0.0";
+}
+
+const PORT = resolveServerPort();
+const HOST = resolveServerHost();
 
 type NodeIncomingReq = {
   method?: string;
