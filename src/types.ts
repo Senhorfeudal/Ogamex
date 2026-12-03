@@ -250,6 +250,119 @@ export type PlanetBiome = "terran" | "oceanic" | "volcanic" | "ice" | "desert" |
 
 export type NpcTier = "abandoned" | "pirate" | "imperial";
 
+export type NpcArchetype =
+  | "ruin"
+  | "raider"
+  | "warlord"
+  | "industrialist"
+  | "scientist"
+  | "turtle"
+  | "opportunist"
+  | "zealot";
+
+export type NpcMood =
+  | "calm"
+  | "confident"
+  | "cautious"
+  | "vengeful"
+  | "opportunistic"
+  | "cornered";
+
+export interface NpcTraits {
+  aggression: number;
+  greed: number;
+  caution: number;
+  curiosity: number;
+  honor: number;
+  patience: number;
+}
+
+export interface NpcFocus {
+  economy: number;
+  research: number;
+  military: number;
+  defense: number;
+}
+
+export interface NpcTargetMemory {
+  targetPlayerId: string;
+  encounters: number;
+  wins: number;
+  losses: number;
+  lastLoot: number;
+  lastOutcome: "win" | "loss" | "draw";
+  threat: number;
+  lastAt: number;
+}
+
+export interface NpcMemory {
+  raidsWon: number;
+  raidsLost: number;
+  defensesWon: number;
+  defensesLost: number;
+  looted: number;
+  lostValue: number;
+  xp: number;
+  mood: NpcMood;
+  lastAction: string;
+  lastActionAt: number;
+  nextActionAt: number;
+  grudgePlayerId?: string;
+  grudgeUntil?: number;
+  targets: NpcTargetMemory[];
+}
+
+export interface NpcProfile {
+  archetype: NpcArchetype;
+  traits: NpcTraits;
+  focus: NpcFocus;
+  likes: string[];
+  dislikes: string[];
+  quote: string;
+  memory: NpcMemory;
+}
+
+export interface NpcBattleLearning {
+  role: "attacker" | "defender";
+  outcome: "attacker_win" | "defender_win" | "draw";
+  lootValue: number;
+  lostValue: number;
+  opponentId: string | null;
+  now: number;
+}
+
+export interface NpcDossierView {
+  id: string;
+  name: string;
+  planetName: string;
+  coords: Coordinates;
+  tier: NpcTier;
+  tierLabel: string;
+  archetype: NpcArchetype;
+  archetypeLabel: string;
+  title: string;
+  quote: string;
+  likes: string[];
+  dislikes: string[];
+  mood: NpcMood;
+  moodLabel: string;
+  traits: NpcTraits;
+  focus: NpcFocus;
+  xp: number;
+  learningStage: string;
+  raidsWon: number;
+  raidsLost: number;
+  defensesWon: number;
+  defensesLost: number;
+  looted: number;
+  lostValue: number;
+  grudgeName: string | null;
+  lastAction: string;
+  points: number;
+  honor: number;
+  active: boolean;
+}
+
 export interface Coordinates {
   galaxy: number;
   system: number;
@@ -350,6 +463,7 @@ export interface GalaxySlotView {
   ownerName: string | null;
   isNpc: boolean;
   isOwn: boolean;
+  npcArchetypeLabel?: string;
   biome: PlanetBiome | null;
   hasMoon: boolean;
   diameterKm: number | null;
@@ -436,6 +550,7 @@ export interface PlayerEmpireState {
   researchPoints?: number;
   militaryPoints?: number;
   npcNextAttackAt?: number;
+  npcProfile?: NpcProfile;
 }
 
 export interface AttackLogEntry {
@@ -492,6 +607,7 @@ export interface OgameClientSnapshot {
   galaxyFleets: FleetMission[];
   incomingFleets: IncomingFleetView[];
   rankings: RankingEntry[];
+  npcDossiers: NpcDossierView[];
   protection: NoobProtectionStatus;
   visitorToken?: string;
 }

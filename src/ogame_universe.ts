@@ -8,6 +8,7 @@ import {
   BUILDING_DEFS,
   BUILDING_ORDER,
   checkRequirements,
+  computeCoordsDistance,
   computeFlightMetrics,
   computePlanetRates,
   DARK_MARKET_ITEMS,
@@ -37,6 +38,17 @@ import {
   noobProtectionStatus,
   pruneAttackLog,
 } from "./shared/ogame_protection";
+import {
+  applyNpcLearning,
+  createNpcProfile,
+  npcArchetypeLabel,
+  npcArchetypeTitle,
+  npcLearningStage,
+  npcMoodLabel,
+  npcTargetMemory,
+  npcTierLabel,
+  npcUnit,
+} from "./shared/npc_ai";
 import type {
   AttackLogEntry,
   BuildingId,
@@ -49,6 +61,9 @@ import type {
   FleetMissionKind,
   GalaxySlotView,
   IncomingFleetView,
+  NpcBattleLearning,
+  NpcDossierView,
+  NpcProfile,
   NpcTier,
   OgameClientSnapshot,
   PlanetBiome,
@@ -68,6 +83,8 @@ const EXPEDITION_POSITION = 16;
 // Cadência da IA dos NPCs (tempo real). O limite diário por jogador evita que
 // uma noite offline vire uma avalanche de ataques.
 const NPC_AI_INTERVAL_MS = 20_000;
+const NPC_ECONOMY_INTERVAL_MS = 24_000;
+const NPC_ECONOMY_JITTER_MS = 18_000;
 const NPC_ATTACK_INTERVAL_MS = 10 * 60_000;
 const NPC_PER_NPC_COOLDOWN_MS = 20 * 60_000;
 const NPC_MAX_ATTACKS_PER_PLAYER_PER_DAY = 6;
@@ -362,6 +379,10 @@ export class OgameUniverseStore {
           player.researchPoints = breakdown.research;
           player.militaryPoints = breakdown.military;
         }
+        if (!player.npcProfile) {
+          const tier = this.npcTierFromState(raw, player) ?? "pirate";
+          player.npcProfile = createNpcProfile(player.id, tier);
+        }
       }
     }
     raw.attackLog = Array.isArray(raw.attackLog) ? raw.attackLog : [];
@@ -561,6 +582,7 @@ export class OgameUniverseStore {
           researchPoints: breakdown.research,
           militaryPoints: breakdown.military,
           npcNextAttackAt: now + NPC_PER_NPC_COOLDOWN_MS,
+          npcProfile: createNpcProfile(ownerId, tier, `${ownerId}:${globalIndex}`, now),
         };
         globalIndex++;
       }
@@ -846,20 +868,37 @@ export class OgameUniverseStore {
     }
     this.state.fleets = remainingFleets;
     this.state.attackLog = pruneAttackLog(this.state.attackLog ?? [], now);
+    this.runNpcEconomy(now, affected);
     this.maybeLaunchNpcAttacks(now, affected);
 
     return Array.from(affected);
   }
 
-  private npcTierOf(player: PlayerEmpireState): NpcTier | null {
+  private npcTierFromState(
+    state: PersistedUniverse,
+    player: PlayerEmpireState,
+  ): NpcTier | null {
     const planet = player.planetIds
-      .map((pid) => this.state.planets[pid])
+      .map((pid) => state.planets[pid])
       .find((p) => Boolean(p));
     if (planet?.npcTier) return planet.npcTier;
     if (player.id.includes("pirate")) return "pirate";
     if (player.id.includes("imperial")) return "imperial";
     if (player.id.includes("abandoned")) return "abandoned";
     return null;
+  }
+
+  private npcTierOf(player: PlayerEmpireState): NpcTier | null {
+    return this.npcTierFromState(this.state, player);
+  }
+
+  private ensureNpcProfile(player: PlayerEmpireState): NpcProfile | null {
+    if (!player.isNpc) return null;
+    if (!player.npcProfile) {
+      const tier = this.npcTierOf(player) ?? "pirate";
+      player.npcProfile = createNpcProfile(player.id, tier);
+    }
+    return player.npcProfile;
   }
 
   private countNpcAttacksAgainstPlayer(
@@ -875,18 +914,90 @@ export class OgameUniverseStore {
     }).length;
   }
 
-  private pickNpcAttackShips(planet: PlanetState): Partial<Record<ShipId, number>> {
+  private pickNpcAttackShips(
+    planet: PlanetState,
+    profile: NpcProfile,
+  ): Partial<Record<ShipId, number>> {
     const picked: Partial<Record<ShipId, number>> = {};
     let combatShips = 0;
+    const ratio = Math.max(
+      0.3,
+      Math.min(0.9, 0.34 + profile.traits.aggression * 0.5 - profile.traits.caution * 0.12),
+    );
     for (const sId of SHIP_ORDER) {
       if (!isCombatShip(sId)) continue;
       const available = planet.ships[sId] ?? 0;
       if (available <= 0) continue;
-      const count = Math.max(1, Math.floor(available * 0.55));
+      const count = Math.max(1, Math.floor(available * ratio));
       picked[sId] = count;
       combatShips += count;
     }
     return combatShips > 0 ? picked : {};
+  }
+
+  private npcMilitaryValue(planet: PlanetState): number {
+    let value = 0;
+    for (const [sId, count] of Object.entries(planet.ships) as [ShipId, number][]) {
+      if (!count) continue;
+      const c = SHIP_DEFS[sId].cost;
+      value += count * (c.metal + c.crystal + c.deuterium);
+    }
+    for (const [dId, count] of Object.entries(planet.defenses) as [DefenseId, number][]) {
+      if (!count) continue;
+      const c = DEFENSE_DEFS[dId].cost;
+      value += count * (c.metal + c.crystal + c.deuterium);
+    }
+    return value;
+  }
+
+  private npcTargetScore(
+    npc: PlayerEmpireState,
+    profile: NpcProfile,
+    targetPlayer: PlayerEmpireState,
+    targetPlanet: PlanetState,
+    origin: PlanetState,
+    now: number,
+  ): number {
+    const metalWeight = profile.likes.includes("metal") ? 1.35 : 1;
+    const crystalWeight = profile.likes.includes("cristal") ? 1.35 : 1.1;
+    const deuteriumWeight = profile.likes.includes("deutério") ? 1.5 : 1.25;
+    const lootValue =
+      targetPlanet.resources.metal * metalWeight +
+      targetPlanet.resources.crystal * crystalWeight +
+      targetPlanet.resources.deuterium * deuteriumWeight;
+    if (lootValue < NPC_MIN_LOOT_VALUE) return -Infinity;
+
+    const attackShips = this.pickNpcAttackShips(origin, profile);
+    const attackValue = Object.entries(attackShips).reduce((sum, [sId, count]) => {
+      if (!count) return sum;
+      const c = SHIP_DEFS[sId as ShipId].cost;
+      return sum + count * (c.metal + c.crystal + c.deuterium);
+    }, 0);
+    if (attackValue <= 0) return -Infinity;
+
+    const defenseValue = this.npcMilitaryValue(targetPlanet);
+    const risk = defenseValue / Math.max(1, attackValue);
+    const memory = npcTargetMemory(profile, targetPlayer.id);
+    const grudge =
+      profile.memory.grudgePlayerId === targetPlayer.id &&
+      (profile.memory.grudgeUntil ?? 0) > now;
+
+    let score = lootValue * (0.8 + profile.traits.greed * 0.6);
+    score *= 1 + (memory?.wins ?? 0) * 0.08 - (memory?.losses ?? 0) * 0.18;
+    score *= 1 - Math.min(0.8, profile.traits.caution * Math.max(0, risk - 0.5));
+    const patienceRange = 60_000 + profile.traits.patience * 80_000;
+    score *=
+      1 -
+      Math.min(
+        0.45,
+        computeCoordsDistance(origin.coords, targetPlanet.coords) / patienceRange,
+      );
+    if (grudge) score *= 1.5;
+    if (risk > 1.15 && profile.traits.caution > 0.55) score *= 0.28;
+    if (targetPlayer.points < npc.points * 0.4) {
+      score *= 1 - profile.traits.honor * 0.3;
+    }
+    return score;
   }
 
   private launchNpcAttack(
@@ -899,8 +1010,10 @@ export class OgameUniverseStore {
       .map((pid) => this.state.planets[pid])
       .find((p): p is PlanetState => Boolean(p));
     if (!origin) return false;
+    const profile = this.ensureNpcProfile(npc);
+    if (!profile) return false;
 
-    const ships = this.pickNpcAttackShips(origin);
+    const ships = this.pickNpcAttackShips(origin, profile);
     const totalShips = Object.values(ships).reduce((a, b) => a + (b ?? 0), 0);
     if (totalShips <= 0) return false;
 
@@ -945,7 +1058,15 @@ export class OgameUniverseStore {
       targetPlanetId: targetPlanet.id,
       at: now,
     });
-    npc.npcNextAttackAt = now + NPC_PER_NPC_COOLDOWN_MS;
+    const cooldown =
+      NPC_PER_NPC_COOLDOWN_MS *
+      (1.15 -
+        profile.traits.aggression * 0.45 +
+        profile.traits.caution * 0.35 +
+        profile.traits.patience * 0.15);
+    npc.npcNextAttackAt = now + Math.max(8 * 60_000, Math.round(cooldown));
+    profile.memory.lastAction = `Lançou um raide contra ${targetPlanet.name}`;
+    profile.memory.lastActionAt = now;
 
     const etaSeconds = Math.max(1, Math.round(metrics.durationMs / 1000));
     this.pushReport(targetPlayer, {
@@ -1015,14 +1136,19 @@ export class OgameUniverseStore {
         if (human.points < npcAttackerFloor(tier)) continue;
         if (!isWithinNoobBand(npc.points, human.points)) continue;
 
+        const profile = this.ensureNpcProfile(npc);
+        if (!profile) continue;
+        const origin = npc.planetIds
+          .map((pid) => this.state.planets[pid])
+          .find((p): p is PlanetState => Boolean(p));
+        if (!origin) continue;
+
         for (const pid of human.planetIds) {
           const planet = this.state.planets[pid];
           if (!planet) continue;
           if (isBashingBlocked(this.state.attackLog ?? [], npc.id, planet.id, now)) continue;
-          const loot =
-            planet.resources.metal + planet.resources.crystal + planet.resources.deuterium;
-          if (loot < NPC_MIN_LOOT_VALUE) continue;
-          const score = loot + Math.random() * 500;
+          const score = this.npcTargetScore(npc, profile, human, planet, origin, now);
+          if (!Number.isFinite(score) || score <= 0) continue;
           if (!best || score > best.score) {
             best = { npc, planet, score };
           }
@@ -1039,6 +1165,468 @@ export class OgameUniverseStore {
         return;
       }
     }
+  }
+
+  /**
+   * The economy AI is intentionally local and cheap: each active NPC may start
+   * one action per interval. Building, research and hangar queues are separate,
+   * but the NPC still only spends once per tick so it cannot outrun players.
+   */
+  private runNpcEconomy(now: number, affected: Set<string>): void {
+    for (const npc of Object.values(this.state.players)) {
+      if (!npc.isNpc) continue;
+      const tier = this.npcTierOf(npc);
+      if (tier !== "pirate" && tier !== "imperial") continue;
+      const profile = this.ensureNpcProfile(npc);
+      if (!profile) continue;
+      if (now < (profile.memory.nextActionAt ?? 0)) continue;
+      profile.memory.nextActionAt =
+        now + NPC_ECONOMY_INTERVAL_MS + Math.floor(Math.random() * NPC_ECONOMY_JITTER_MS);
+
+      const planet = npc.planetIds
+        .map((pid) => this.state.planets[pid])
+        .find((p): p is PlanetState => Boolean(p));
+      if (!planet) continue;
+
+      if (this.npcAct(npc, planet, profile, now)) {
+        affected.add(npc.id);
+        this.schedulePersist();
+      }
+    }
+  }
+
+  private npcAct(
+    npc: PlayerEmpireState,
+    planet: PlanetState,
+    profile: NpcProfile,
+    now: number,
+  ): boolean {
+    const rates = computePlanetRates(planet, npc.techs, this.state.universeSpeed);
+    const options: Array<{ kind: "building" | "research" | "units"; score: number }> = [];
+    const focus = profile.focus;
+
+    if (!planet.buildingQueue) {
+      let score = 2 + focus.economy * 8 + focus.research * 1.5;
+      if (rates.energyFactor < 0.9) score += 6;
+      if (
+        planet.resources.metal > rates.storageCap.metal * 0.9 ||
+        planet.resources.crystal > rates.storageCap.crystal * 0.9
+      ) {
+        score += 4;
+      }
+      score += npcUnit(npc.id, `act:building:${now}`) * 2;
+      options.push({ kind: "building", score });
+    }
+    if (!npc.researchQueue) {
+      const score =
+        1 +
+        focus.research * 9 +
+        profile.traits.curiosity * 1.5 +
+        npcUnit(npc.id, `act:research:${now}`) * 2;
+      options.push({ kind: "research", score });
+    }
+    if (planet.shipyardQueue.length === 0) {
+      const threat =
+        profile.memory.defensesLost > profile.memory.defensesWon &&
+        profile.memory.defensesLost > 0
+          ? 2
+          : 0;
+      const score =
+        1 +
+        (focus.military + focus.defense) * 7 +
+        threat +
+        npcUnit(npc.id, `act:units:${now}`) * 2;
+      options.push({ kind: "units", score });
+    }
+
+    options.sort((a, b) => b.score - a.score);
+    for (const option of options) {
+      if (option.kind === "building" && this.npcTryBuilding(npc, planet, profile, rates, now)) {
+        return true;
+      }
+      if (option.kind === "research" && this.npcTryResearch(npc, planet, profile, now)) {
+        return true;
+      }
+      if (option.kind === "units" && this.npcTryUnits(npc, planet, profile, now)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private npcReserve(profile: NpcProfile): ResourceBundle {
+    const scale = 1 + profile.traits.greed * 2;
+    return {
+      metal: Math.round(1_200 * scale),
+      crystal: Math.round(900 * scale),
+      deuterium: Math.round(600 * scale),
+    };
+  }
+
+  private npcCanAfford(planet: PlanetState, cost: ResourceBundle, profile: NpcProfile): boolean {
+    const reserve = this.npcReserve(profile);
+    return (
+      planet.resources.metal - reserve.metal >= cost.metal &&
+      planet.resources.crystal - reserve.crystal >= cost.crystal &&
+      planet.resources.deuterium - reserve.deuterium >= cost.deuterium
+    );
+  }
+
+  private npcSpend(planet: PlanetState, cost: ResourceBundle): void {
+    planet.resources.metal = Math.max(0, planet.resources.metal - cost.metal);
+    planet.resources.crystal = Math.max(0, planet.resources.crystal - cost.crystal);
+    planet.resources.deuterium = Math.max(0, planet.resources.deuterium - cost.deuterium);
+  }
+
+  private npcAwardPoints(
+    npc: PlayerEmpireState,
+    kind: "economy" | "research" | "military",
+    cost: ResourceBundle,
+  ): void {
+    const gained = Math.max(
+      1,
+      Math.floor((cost.metal + cost.crystal + cost.deuterium) / 1000),
+    );
+    if (kind === "economy") npc.economyPoints = (npc.economyPoints ?? 0) + gained;
+    if (kind === "research") npc.researchPoints = (npc.researchPoints ?? 0) + gained;
+    if (kind === "military") npc.militaryPoints = (npc.militaryPoints ?? 0) + gained;
+    npc.points = Math.max(
+      1,
+      (npc.economyPoints ?? 0) + (npc.researchPoints ?? 0) + (npc.militaryPoints ?? 0),
+    );
+  }
+
+  private npcApplyBattleLosses(npc: PlayerEmpireState, losses: ResourceBundle): void {
+    const lostValue = losses.metal + losses.crystal + losses.deuterium;
+    if (lostValue <= 0) return;
+    const lost = Math.max(1, Math.floor(lostValue / 1000));
+    npc.militaryPoints = Math.max(0, (npc.militaryPoints ?? 0) - lost);
+    npc.points = Math.max(
+      1,
+      (npc.economyPoints ?? 0) + (npc.researchPoints ?? 0) + (npc.militaryPoints ?? 0),
+    );
+  }
+
+  private npcTryBuilding(
+    npc: PlayerEmpireState,
+    planet: PlanetState,
+    profile: NpcProfile,
+    rates: ReturnType<typeof computePlanetRates>,
+    now: number,
+  ): boolean {
+    if (planet.buildingQueue) return false;
+    if (planet.fieldsUsed >= planet.fieldsMax) return false;
+
+    const candidates: Array<{ id: BuildingId; score: number }> = [];
+    const focus = profile.focus;
+    const add = (id: BuildingId, base: number) => {
+      const def = BUILDING_DEFS[id];
+      if (!def) return;
+      const level = planet.buildings[id] ?? 0;
+      if (level >= 40) return;
+      const req = checkRequirements(def.requires, planet.buildings, npc.techs);
+      if (!req.met) return;
+      const repeatPenalty = 1 / (1 + level * 0.045);
+      const jitter = npcUnit(npc.id, `build:${id}:${level}`) * 1.2;
+      candidates.push({ id, score: base * repeatPenalty + jitter });
+    };
+
+    if (rates.energyFactor < 0.92) {
+      add("solar_plant", 12 + focus.economy * 4);
+      add("fusion_reactor", 7 + focus.economy * 3);
+    } else {
+      add("solar_plant", 2 + focus.economy * 2);
+      add("fusion_reactor", 1 + focus.economy * 2);
+    }
+
+    add("metal_mine", 4 + focus.economy * 6 + (profile.likes.includes("metal") ? 1.5 : 0));
+    add(
+      "crystal_mine",
+      4 + focus.economy * 6 + (profile.likes.includes("cristal") ? 1.5 : 0),
+    );
+    add(
+      "deuterium_synthesizer",
+      4 + focus.economy * 6 + (profile.likes.includes("deutério") ? 1.5 : 0),
+    );
+
+    if (planet.resources.metal >= rates.storageCap.metal * 0.88) {
+      add("metal_storage", 9);
+    }
+    if (planet.resources.crystal >= rates.storageCap.crystal * 0.88) {
+      add("crystal_storage", 9);
+    }
+    if (planet.resources.deuterium >= rates.storageCap.deuterium * 0.88) {
+      add("deuterium_tank", 8);
+    }
+
+    add("robotics_factory", 3 + focus.economy * 2 + focus.military * 2);
+    add(
+      "shipyard",
+      2 + focus.military * 6 + (profile.archetype === "raider" ? 2 : 0),
+    );
+    add("research_lab", 2 + focus.research * 7);
+    add("nanite_factory", 1 + focus.economy * 2 + focus.military * 1.5);
+    add("missile_silo", 1 + focus.defense * 5);
+
+    candidates.sort((a, b) => b.score - a.score);
+    for (const candidate of candidates) {
+      const level = planet.buildings[candidate.id] ?? 0;
+      const cost = getBuildingUpgradeCost(candidate.id, level);
+      if (!this.npcCanAfford(planet, cost, profile)) continue;
+
+      this.npcSpend(planet, cost);
+      const dur = getBuildingBuildDurationMs(
+        cost,
+        planet.buildings.robotics_factory ?? 0,
+        planet.buildings.nanite_factory ?? 0,
+        this.state.universeSpeed,
+      );
+      planet.buildingQueue = {
+        buildingId: candidate.id,
+        targetLevel: level + 1,
+        startedAt: now,
+        finishesAt: now + dur,
+      };
+      this.npcAwardPoints(npc, "economy", cost);
+      profile.memory.lastAction = `Construiu ${BUILDING_DEFS[candidate.id].shortName} Nv.${level + 1}`;
+      profile.memory.lastActionAt = now;
+      return true;
+    }
+    return false;
+  }
+
+  private npcTryResearch(
+    npc: PlayerEmpireState,
+    planet: PlanetState,
+    profile: NpcProfile,
+    now: number,
+  ): boolean {
+    if (npc.researchQueue) return false;
+
+    const candidates: Array<{ id: TechId; score: number }> = [];
+    const focus = profile.focus;
+    const traits = profile.traits;
+    const add = (id: TechId, base: number) => {
+      const def = TECH_DEFS[id];
+      if (!def) return;
+      const level = npc.techs[id] ?? 0;
+      if (level >= 30) return;
+      const req = checkRequirements(def.requires, planet.buildings, npc.techs);
+      if (!req.met) return;
+      const repeatPenalty = 1 / (1 + level * 0.08);
+      const jitter = npcUnit(npc.id, `tech:${id}:${level}`) * 1.2;
+      candidates.push({ id, score: base * repeatPenalty + jitter });
+    };
+
+    add("energy_tech", 3 + focus.economy * 3 + focus.research * 2);
+    add("laser_tech", 1 + focus.research * 2 + focus.defense * 2);
+    add("ion_tech", 1 + focus.research * 3 + focus.military);
+    add("hyperspace_tech", 1 + focus.research * 3 + focus.military);
+    add("plasma_tech", 1 + focus.research * 4 + focus.economy * 2);
+    add("combustion_drive", 2 + focus.military * 2 + (profile.archetype === "raider" ? 2 : 0));
+    add("impulse_drive", 2 + focus.military * 2 + (profile.archetype === "raider" ? 1 : 0));
+    add("hyperspace_drive", 1 + focus.military * 2 + focus.research);
+    add("espionage_tech", 0.5 + traits.curiosity * 4 + (profile.archetype === "raider" ? 1.5 : 0));
+    add("computer_tech", 2 + focus.military + focus.research * 2);
+    add("astrophysics", 0.5 + focus.research * 2 + focus.economy);
+    add("weapons_tech", 1 + focus.military * 5 + (profile.archetype === "warlord" ? 2 : 0));
+    add("shielding_tech", 1 + focus.defense * 4 + focus.military * 2);
+    add("armour_tech", 1 + focus.defense * 3 + focus.military * 2);
+
+    candidates.sort((a, b) => b.score - a.score);
+    for (const candidate of candidates) {
+      const level = npc.techs[candidate.id] ?? 0;
+      const cost = getTechUpgradeCost(candidate.id, level);
+      if (!this.npcCanAfford(planet, cost, profile)) continue;
+
+      this.npcSpend(planet, cost);
+      const dur = getResearchDurationMs(
+        cost,
+        planet.buildings.research_lab ?? 0,
+        this.state.universeSpeed,
+      );
+      npc.researchQueue = {
+        techId: candidate.id,
+        planetId: planet.id,
+        targetLevel: level + 1,
+        startedAt: now,
+        finishesAt: now + dur,
+      };
+      this.npcAwardPoints(npc, "research", cost);
+      profile.memory.lastAction = `Pesquisou ${TECH_DEFS[candidate.id].name} Nv.${level + 1}`;
+      profile.memory.lastActionAt = now;
+      return true;
+    }
+    return false;
+  }
+
+  private npcTryUnits(
+    npc: PlayerEmpireState,
+    planet: PlanetState,
+    profile: NpcProfile,
+    now: number,
+  ): boolean {
+    if (planet.shipyardQueue.length > 0) return false;
+    if ((planet.buildings.shipyard ?? 0) <= 0) return false;
+
+    const candidates: Array<{
+      kind: "ship" | "defense";
+      unitId: ShipId | DefenseId;
+      score: number;
+    }> = [];
+    const focus = profile.focus;
+    const hasGrudge = Boolean(
+      profile.memory.grudgePlayerId &&
+        (profile.memory.grudgeUntil ?? 0) > now,
+    );
+    const urgency = Math.max(
+      0,
+      Math.min(
+        1,
+        focus.defense * 1.2 +
+          profile.memory.defensesLost * 0.08 +
+          (hasGrudge ? 0.15 : 0) +
+          (profile.archetype === "turtle" ? 0.25 : 0) -
+          profile.memory.defensesWon * 0.02,
+      ),
+    );
+
+    const addDefense = (id: DefenseId, base: number) => {
+      const def = DEFENSE_DEFS[id];
+      if (!def) return;
+      const req = checkRequirements(def.requires, planet.buildings, npc.techs);
+      if (!req.met) return;
+      const remaining = def.maxCount
+        ? def.maxCount - (planet.defenses[id] ?? 0)
+        : Infinity;
+      if (remaining <= 0) return;
+      candidates.push({
+        kind: "defense",
+        unitId: id,
+        score:
+          base *
+          (0.5 + focus.defense * 2.5) *
+          (0.5 + urgency) +
+          npcUnit(npc.id, `def:${id}:${now}`),
+      });
+    };
+
+    const addShip = (id: ShipId, base: number) => {
+      const def = SHIP_DEFS[id];
+      if (!def) return;
+      const req = checkRequirements(def.requires, planet.buildings, npc.techs);
+      if (!req.met) return;
+      candidates.push({
+        kind: "ship",
+        unitId: id,
+        score:
+          base *
+          (0.4 + focus.military * 2.5) +
+          (id === "small_cargo" ? profile.traits.greed * 1.5 : 0) +
+          npcUnit(npc.id, `ship:${id}:${now}`),
+      });
+    };
+
+    addDefense("rocket_launcher", 1.4);
+    addDefense("light_laser", 1.5);
+    addDefense("heavy_laser", 1.6);
+    addDefense("gauss_cannon", 1.4);
+    addDefense("ion_cannon", 1.3);
+    addDefense("plasma_turret", 1.5);
+    addDefense("small_shield_dome", 0.7);
+    addDefense("large_shield_dome", 0.58);
+
+    addShip("light_fighter", 1.3);
+    addShip("heavy_fighter", 1.25);
+    addShip("cruiser", 1.2);
+    addShip("battleship", 1.0);
+    addShip("battlecruiser", 0.8);
+    addShip("bomber", 0.65);
+    addShip("destroyer", 0.6);
+    addShip("deathstar", 0.2);
+    addShip("small_cargo", 0.8);
+    addShip("espionage_probe", 0.18);
+
+    if (profile.archetype === "raider") {
+      for (const c of candidates) {
+        if (c.unitId === "light_fighter" || c.unitId === "cruiser") c.score *= 1.3;
+      }
+    }
+    if (profile.archetype === "turtle") {
+      for (const c of candidates) {
+        if (c.kind === "defense") c.score *= 1.35;
+      }
+    }
+    if (profile.archetype === "scientist") {
+      for (const c of candidates) {
+        if (c.unitId === "espionage_probe") c.score *= 2.5;
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    for (const candidate of candidates) {
+      const def =
+        candidate.kind === "ship"
+          ? SHIP_DEFS[candidate.unitId as ShipId]
+          : DEFENSE_DEFS[candidate.unitId as DefenseId];
+      if (!def) continue;
+
+      const reserve = this.npcReserve(profile);
+      const ratio = 0.28 + profile.traits.greed * 0.22;
+      const budgetM = Math.max(0, (planet.resources.metal - reserve.metal) * ratio);
+      const budgetC = Math.max(0, (planet.resources.crystal - reserve.crystal) * ratio);
+      const budgetD = Math.max(0, (planet.resources.deuterium - reserve.deuterium) * ratio);
+      const maxByResource = Math.min(
+        def.cost.metal > 0 ? budgetM / def.cost.metal : Infinity,
+        def.cost.crystal > 0 ? budgetC / def.cost.crystal : Infinity,
+        def.cost.deuterium > 0 ? budgetD / def.cost.deuterium : Infinity,
+      );
+      let qty = Math.max(0, Math.min(100, Math.floor(maxByResource)));
+      if (candidate.kind === "defense") {
+        const dDef = DEFENSE_DEFS[candidate.unitId as DefenseId];
+        if (dDef.maxCount) {
+          const queued = planet.shipyardQueue
+            .filter((q) => q.kind === "defense" && q.unitId === candidate.unitId)
+            .reduce((a, q) => a + q.quantity, 0);
+          qty = Math.min(
+            qty,
+            Math.max(0, dDef.maxCount - (planet.defenses[candidate.unitId as DefenseId] ?? 0) - queued),
+          );
+        }
+      }
+      if (qty <= 0) continue;
+
+      const cost: ResourceBundle = {
+        metal: def.cost.metal * qty,
+        crystal: def.cost.crystal * qty,
+        deuterium: def.cost.deuterium * qty,
+      };
+      if (!this.npcCanAfford(planet, cost, profile)) continue;
+
+      this.npcSpend(planet, cost);
+      const unitDurationMs = getUnitBuildDurationMs(
+        def.cost,
+        planet.buildings.shipyard ?? 0,
+        planet.buildings.nanite_factory ?? 0,
+        this.state.universeSpeed,
+      );
+      const prev = planet.shipyardQueue[planet.shipyardQueue.length - 1];
+      const prevLastUnitAt = prev
+        ? prev.nextUnitAt + Math.max(0, prev.quantity - 1) * prev.unitDurationMs
+        : now;
+      planet.shipyardQueue.push({
+        kind: candidate.kind,
+        unitId: candidate.unitId,
+        quantity: qty,
+        unitDurationMs,
+        nextUnitAt: Math.max(now, prevLastUnitAt) + unitDurationMs,
+      });
+      this.npcAwardPoints(npc, "military", cost);
+      profile.memory.lastAction = `Produziu ${qty}x ${def.name}`;
+      profile.memory.lastActionAt = now;
+      return true;
+    }
+    return false;
   }
 
   private findPlanetAtCoords(coords: Coordinates): PlanetState | null {
@@ -1437,6 +2025,36 @@ export class OgameUniverseStore {
         defender.honor = (defender.honor ?? 0) + delta;
       }
 
+      const lootValue = loot.metal + loot.crystal + loot.deuterium;
+      const attackerProfile = attacker.isNpc ? this.ensureNpcProfile(attacker) : null;
+      if (attackerProfile) {
+        const event: NpcBattleLearning = {
+          role: "attacker",
+          outcome: combat.outcome,
+          lootValue,
+          lostValue: destroyedAttackerValue,
+          opponentId: defender?.id ?? null,
+          now,
+        };
+        attacker.npcProfile = applyNpcLearning(attackerProfile, event);
+        this.npcApplyBattleLosses(attacker, combat.attackerLosses);
+      }
+      if (defender?.isNpc) {
+        const defenderProfile = this.ensureNpcProfile(defender);
+        if (defenderProfile) {
+          const event: NpcBattleLearning = {
+            role: "defender",
+            outcome: combat.outcome,
+            lootValue,
+            lostValue: destroyedDefenderValue,
+            opponentId: attacker.id,
+            now,
+          };
+          defender.npcProfile = applyNpcLearning(defenderProfile, event);
+          this.npcApplyBattleLosses(defender, combat.defenderLosses);
+        }
+      }
+
       const outcomeText =
         combat.outcome === "attacker_win"
           ? "Vitória do Atacante!"
@@ -1746,6 +2364,9 @@ export class OgameUniverseStore {
         ownerName: planet?.ownerName ?? null,
         isNpc: planet?.isNpc ?? false,
         isOwn: planet?.ownerId === playerId,
+        npcArchetypeLabel: owner?.npcProfile
+          ? npcArchetypeLabel(owner.npcProfile.archetype)
+          : undefined,
         biome: planet?.biome ?? null,
         hasMoon: planet?.hasMoon ?? false,
         diameterKm: planet?.diameterKm ?? null,
@@ -1772,6 +2393,67 @@ export class OgameUniverseStore {
       cargo: { metal: 0, crystal: 0, deuterium: 0 },
       fuelUsed: 0,
     };
+  }
+
+  private buildNpcDossiers(): NpcDossierView[] {
+    const tierOrder: Record<NpcTier, number> = {
+      abandoned: 0,
+      pirate: 1,
+      imperial: 2,
+    };
+    return Object.values(this.state.players)
+      .filter((p) => p.isNpc)
+      .map((npc): NpcDossierView | null => {
+        const tier = this.npcTierOf(npc) ?? "pirate";
+        const profile = this.ensureNpcProfile(npc) ?? createNpcProfile(npc.id, tier);
+        const planet = npc.planetIds
+          .map((pid) => this.state.planets[pid])
+          .find((p): p is PlanetState => Boolean(p));
+        if (!planet) return null;
+        const grudge = profile.memory.grudgePlayerId
+          ? this.state.players[profile.memory.grudgePlayerId]
+          : null;
+        return {
+          id: npc.id,
+          name: npc.commanderName,
+          planetName: planet.name,
+          coords: { ...planet.coords },
+          tier,
+          tierLabel: npcTierLabel(tier),
+          archetype: profile.archetype,
+          archetypeLabel: npcArchetypeLabel(profile.archetype),
+          title: npcArchetypeTitle(profile.archetype),
+          quote: profile.quote,
+          likes: [...profile.likes],
+          dislikes: [...profile.dislikes],
+          mood: profile.memory.mood,
+          moodLabel: npcMoodLabel(profile.memory.mood),
+          traits: { ...profile.traits },
+          focus: { ...profile.focus },
+          xp: profile.memory.xp,
+          learningStage: npcLearningStage(profile.memory),
+          raidsWon: profile.memory.raidsWon,
+          raidsLost: profile.memory.raidsLost,
+          defensesWon: profile.memory.defensesWon,
+          defensesLost: profile.memory.defensesLost,
+          looted: profile.memory.looted,
+          lostValue: profile.memory.lostValue,
+          grudgeName: grudge?.commanderName ?? null,
+          lastAction:
+            tier === "abandoned"
+              ? "Sinais inativos — ruínas à deriva"
+              : profile.memory.lastAction,
+          points: npc.points,
+          honor: npc.honor ?? 0,
+          active: tier !== "abandoned",
+        };
+      })
+      .filter((d): d is NpcDossierView => Boolean(d))
+      .sort((a, b) => {
+        const byTier = tierOrder[a.tier] - tierOrder[b.tier];
+        if (byTier !== 0) return byTier;
+        return b.points - a.points;
+      });
   }
 
   getSnapshot(
@@ -1857,6 +2539,7 @@ export class OgameUniverseStore {
         .map((f) => this.toGalaxyFleetView(f, playerId)),
       incomingFleets,
       rankings,
+      npcDossiers: this.buildNpcDossiers(),
       protection: noobProtectionStatus(player.points),
     };
   }

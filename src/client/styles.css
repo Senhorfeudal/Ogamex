@@ -386,6 +386,183 @@ button:focus-visible {
   border-color: rgba(16, 185, 129, 0.35) !important;
 }
 
+/* ---------------- NPC Dossiers ---------------- */
+
+.npc-dossier-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
+  gap: 10px;
+}
+
+.npc-dossier {
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.npc-dossier.is-ruin {
+  opacity: 0.78;
+  border-style: dashed;
+}
+
+.npc-dossier-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.npc-dossier-name {
+  font-weight: 800;
+  font-size: 13.5px;
+  color: #f8fafc;
+}
+
+.npc-dossier-title {
+  font-size: 10.5px;
+  color: var(--accent-cyan);
+  margin-top: 1px;
+}
+
+.npc-tier-badge {
+  border: 1px solid rgba(148, 163, 184, 0.4);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.npc-tier-badge.is-pirate {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+
+.npc-tier-badge.is-imperial {
+  border-color: rgba(168, 85, 247, 0.55);
+  color: #d8b4fe;
+}
+
+.npc-tier-badge.is-abandoned {
+  border-color: rgba(100, 116, 139, 0.55);
+  color: #cbd5e1;
+}
+
+.npc-dossier-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+}
+
+.npc-dossier-quote {
+  margin: 0;
+  font-size: 11.5px;
+  font-style: italic;
+  color: #cbd5e1;
+  line-height: 1.35;
+}
+
+.npc-tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.npc-tag {
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 9.5px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.npc-tag.is-like {
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.3);
+}
+
+.npc-tag.is-dislike {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.28);
+}
+
+.npc-bar-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.npc-bar-group.is-focus {
+  padding-top: 5px;
+  border-top: 1px solid rgba(148, 163, 184, 0.1);
+}
+
+.npc-bar-row {
+  display: grid;
+  grid-template-columns: 76px 1fr 26px;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.npc-bar-row b {
+  text-align: right;
+  font-family: var(--font-mono);
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.npc-bar-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  overflow: hidden;
+}
+
+.npc-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.7), rgba(56, 189, 248, 0.95));
+}
+
+.npc-bar-fill.is-focus {
+  background: linear-gradient(90deg, rgba(168, 85, 247, 0.65), rgba(217, 70, 239, 0.95));
+}
+
+.npc-dossier-learning {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 10px;
+  color: var(--text-muted);
+  border-top: 1px solid rgba(148, 163, 184, 0.1);
+  padding-top: 6px;
+}
+
+.npc-learning-badge {
+  color: #fde68a;
+  font-weight: 700;
+}
+
+.npc-dossier-last {
+  font-size: 10.5px;
+  color: #cbd5e1;
+  border-left: 2px solid rgba(56, 189, 248, 0.45);
+  padding-left: 7px;
+}
+
 /* ---------------- Walk Mode Controls ---------------- */
 
 .walk-hint {

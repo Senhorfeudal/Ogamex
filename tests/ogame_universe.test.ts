@@ -11,6 +11,11 @@ import {
   isWithinNoobBand,
   noobProtectionStatus,
 } from "../src/shared/ogame_protection.ts";
+import {
+  applyNpcLearning,
+  createNpcProfile,
+  npcLearningStage,
+} from "../src/shared/npc_ai.ts";
 
 type StoreInternals = { state: any };
 
@@ -445,6 +450,153 @@ test("NPC attack creates an inbound fleet and an alert report", () => {
     assert.ok(fleet, "expected an inbound NPC fleet");
     assert.equal(fleet.phase, "outbound");
     assert.ok(human.reports.some((r: any) => r.kind === "alert"));
+  } finally {
+    cleanup();
+  }
+});
+
+test("seed gives every NPC a persistent personality dossier", () => {
+  const { store, cleanup } = makeStore();
+  try {
+    const viewer = store.ensurePlayer("player_dossier_viewer");
+    const state = stateOf(store);
+    const npcs = Object.values(state.players).filter((p: any) => p.isNpc) as any[];
+
+    assert.equal(npcs.length, 40);
+    assert.ok(npcs.every((npc) => npc.npcProfile));
+    assert.ok(new Set(npcs.map((npc) => npc.npcProfile.archetype)).size >= 4);
+
+    const snapshot = store.getSnapshot(viewer.id, 1, 1);
+    assert.equal(snapshot.npcDossiers.length, 40);
+    const dossier = snapshot.npcDossiers.find((d) => d.tier === "pirate");
+    assert.ok(dossier);
+    assert.ok(dossier.traits.aggression >= 0 && dossier.traits.aggression <= 1);
+    assert.ok(dossier.focus.military >= 0 && dossier.focus.military <= 1);
+    assert.ok(dossier.likes.length > 0);
+    assert.equal(dossier.learningStage, "Iniciante");
+
+    const npcSlot = snapshot.activeSystem.slots.find((slot) => slot.isNpc);
+    assert.ok(npcSlot);
+    assert.ok(npcSlot.npcArchetypeLabel);
+  } finally {
+    cleanup();
+  }
+});
+
+test("NPC economy AI spends resources on buildings, research and units", () => {
+  const { store, cleanup } = makeStore();
+  try {
+    const state = stateOf(store);
+    const pirate = (Object.values(state.players) as any[]).find(
+      (p) => p.isNpc && p.id.includes("pirate"),
+    );
+    assert.ok(pirate);
+    const planet = state.planets[pirate.planetIds[0]];
+    const profile = pirate.npcProfile;
+
+    planet.resources = { metal: 50_000_000, crystal: 50_000_000, deuterium: 50_000_000 };
+    planet.buildingQueue = null;
+    pirate.researchQueue = null;
+    planet.shipyardQueue = [];
+    planet.buildings.research_lab = Math.max(planet.buildings.research_lab, 8);
+    planet.buildings.shipyard = Math.max(planet.buildings.shipyard, 8);
+    const pointsBefore = pirate.points;
+
+    const now = Date.now();
+    const built = (store as any).npcTryBuilding(pirate, planet, profile, {
+      energyFactor: 1,
+      storageCap: { metal: 1_000_000, crystal: 1_000_000, deuterium: 1_000_000 },
+    }, now);
+    assert.equal(built, true);
+    assert.ok(planet.buildingQueue);
+
+    const researched = (store as any).npcTryResearch(pirate, planet, profile, now);
+    assert.equal(researched, true);
+    assert.ok(pirate.researchQueue);
+
+    const produced = (store as any).npcTryUnits(pirate, planet, profile, now);
+    assert.equal(produced, true);
+    assert.ok(planet.shipyardQueue.length > 0);
+    assert.ok(pirate.points > pointsBefore, "investments should raise NPC points");
+  } finally {
+    cleanup();
+  }
+});
+
+test("NPC learning changes temperament, remembers targets and holds grudges", () => {
+  const base = createNpcProfile("npc_pirate_learning", "pirate", "learning-test", 1_000);
+  const afterLoss = applyNpcLearning(base, {
+    role: "attacker",
+    outcome: "defender_win",
+    lootValue: 0,
+    lostValue: 80_000,
+    opponentId: "player_rival",
+    now: 2_000,
+  });
+
+  assert.equal(afterLoss.memory.raidsLost, 1);
+  assert.ok(afterLoss.traits.caution > base.traits.caution);
+  assert.ok(afterLoss.traits.aggression < base.traits.aggression);
+  assert.equal(afterLoss.memory.grudgePlayerId, "player_rival");
+  assert.equal(afterLoss.memory.targets[0].targetPlayerId, "player_rival");
+  assert.equal(afterLoss.memory.targets[0].losses, 1);
+  assert.ok(afterLoss.memory.xp > 0);
+  assert.equal(npcLearningStage(afterLoss.memory), "Iniciante");
+
+  const afterWin = applyNpcLearning(afterLoss, {
+    role: "attacker",
+    outcome: "attacker_win",
+    lootValue: 12_000,
+    lostValue: 1_000,
+    opponentId: "player_rival",
+    now: 3_000,
+  });
+
+  assert.equal(afterWin.memory.raidsWon, 1);
+  assert.equal(afterWin.memory.targets[0].wins, 1);
+  assert.equal(afterWin.memory.grudgePlayerId, undefined);
+  assert.ok(afterWin.memory.looted >= 12_000);
+  assert.ok(afterWin.traits.aggression >= afterLoss.traits.aggression);
+});
+
+test("NPC combat learning is applied when an NPC raid resolves", () => {
+  const { store, cleanup } = makeStore();
+  try {
+    const human = store.ensurePlayer("player_npc_learning_target");
+    const state = stateOf(store);
+    const humanPlanet = state.planets[human.planetIds[0]];
+    const pirate = (Object.values(state.players) as any[]).find(
+      (p) => p.isNpc && p.id.includes("pirate"),
+    );
+    assert.ok(pirate);
+    const piratePlanet = state.planets[pirate.planetIds[0]];
+
+    for (const key of Object.keys(humanPlanet.ships)) humanPlanet.ships[key] = 0;
+    for (const key of Object.keys(humanPlanet.defenses)) humanPlanet.defenses[key] = 0;
+    humanPlanet.resources = { metal: 120_000, crystal: 90_000, deuterium: 60_000 };
+    piratePlanet.ships.cruiser = 1_000;
+    human.points = pirate.points;
+    pirate.npcNextAttackAt = 0;
+
+    const now = Date.now();
+    const launched = (store as any).launchNpcAttack(pirate, humanPlanet, human, now);
+    assert.equal(launched, true);
+    const fleet = state.fleets.find(
+      (f: any) => f.ownerId === pirate.id && f.targetPlanetId === humanPlanet.id,
+    );
+    assert.ok(fleet);
+
+    store.advanceUniverse(fleet.arrivalAt + 1);
+
+    const memory = pirate.npcProfile.memory;
+    const targetMemory = memory.targets.find(
+      (t: any) => t.targetPlayerId === human.id,
+    );
+    assert.ok(targetMemory, "NPC should remember the player it attacked");
+    assert.equal(targetMemory.encounters, 1);
+    assert.ok(memory.raidsWon + memory.raidsLost >= 1);
+    assert.ok(memory.xp > 0);
+    assert.ok(Number.isFinite(pirate.points));
   } finally {
     cleanup();
   }

@@ -30,6 +30,8 @@ import type {
   DarkMarketItemId,
   DefenseId,
   FleetMissionKind,
+  NpcDossierView,
+  NpcTier,
   OgameClientSnapshot,
   RankingCategory,
   ShipId,
@@ -53,6 +55,7 @@ type DockTab =
   | "fleet"
   | "galaxy"
   | "ranking"
+  | "npcs"
   | "reports"
   | "dark_market";
 
@@ -147,6 +150,7 @@ export default function App() {
   const [fleetMission, setFleetMission] = useState<FleetMissionKind>("attack");
   const [fleetSpeedPct, setFleetSpeedPct] = useState<number>(100);
   const [rankingCategory, setRankingCategory] = useState<RankingCategory>("total");
+  const [npcTierFilter, setNpcTierFilter] = useState<"all" | NpcTier>("all");
   const [fleetCargo, setFleetCargo] = useState<{ metal: number; crystal: number; deuterium: number }>({
     metal: 0,
     crystal: 0,
@@ -1401,6 +1405,11 @@ export default function App() {
                     <span>
                       {slot.ownerName}{" "}
                       <span style={{ color: "var(--text-muted)", fontSize: 11 }}>({slot.points} pts)</span>
+                      {slot.npcArchetypeLabel && (
+                        <span style={{ color: "var(--accent-cyan)", fontSize: 10.5, display: "block" }}>
+                          {slot.npcArchetypeLabel}
+                        </span>
+                      )}
                     </span>
                   ) : (
                     "—"
@@ -1565,6 +1574,134 @@ export default function App() {
               ))}
             </tbody>
           </table>
+        </div>
+      </div>
+    );
+  };
+
+  const renderNpcTab = () => {
+    if (!snapshot) return null;
+    const filters: Array<["all" | NpcTier, string]> = [
+      ["all", "Todos"],
+      ["pirate", "Piratas"],
+      ["imperial", "Impérios"],
+      ["abandoned", "Abandonados"],
+    ];
+    const dossiers = snapshot.npcDossiers.filter(
+      (d) => npcTierFilter === "all" || d.tier === npcTierFilter,
+    );
+    const traitLabels: Array<[keyof NpcDossierView["traits"], string]> = [
+      ["aggression", "Agressividade"],
+      ["greed", "Ganância"],
+      ["caution", "Cautela"],
+      ["curiosity", "Curiosidade"],
+      ["honor", "Honra"],
+      ["patience", "Paciência"],
+    ];
+    const focusLabels: Array<[keyof NpcDossierView["focus"], string]> = [
+      ["economy", "Economia"],
+      ["research", "Pesquisa"],
+      ["military", "Militar"],
+      ["defense", "Defesa"],
+    ];
+
+    return (
+      <div>
+        <div className="galaxy-toolbar">
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>Facções:</span>
+            {filters.map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`ctrl-btn ${npcTierFilter === id ? "is-active" : ""}`}
+                onClick={() => {
+                  audioSynth.playClick();
+                  setNpcTierFilter(id);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <span className="card-desc">
+            {dossiers.length} NPCs monitorados. Personalidade, foco e memória de combate.
+          </span>
+        </div>
+
+        <div className="npc-dossier-grid">
+          {dossiers.map((d) => (
+            <article key={d.id} className={`npc-dossier ${d.active ? "" : "is-ruin"}`}>
+              <header className="npc-dossier-head">
+                <div>
+                  <div className="npc-dossier-name">{d.name}</div>
+                  <div className="npc-dossier-title">
+                    {d.archetypeLabel} · {d.title}
+                  </div>
+                </div>
+                <span className={`npc-tier-badge is-${d.tier}`}>{d.tierLabel}</span>
+              </header>
+
+              <div className="npc-dossier-meta">
+                <span>{formatCoords(d.coords)}</span>
+                <span>Humor: {d.moodLabel}</span>
+                <span>{formatNumber(d.points)} pts</span>
+                <span>Honra {d.honor > 0 ? "+" : ""}{formatNumber(d.honor)}</span>
+              </div>
+
+              <p className="npc-dossier-quote">“{d.quote}”</p>
+
+              <div className="npc-tag-row">
+                {d.likes.map((like) => (
+                  <span key={`like-${like}`} className="npc-tag is-like">
+                    + {like}
+                  </span>
+                ))}
+                {d.dislikes.map((dislike) => (
+                  <span key={`dislike-${dislike}`} className="npc-tag is-dislike">
+                    − {dislike}
+                  </span>
+                ))}
+              </div>
+
+              <div className="npc-bar-group">
+                {traitLabels.map(([key, label]) => (
+                  <div key={key} className="npc-bar-row">
+                    <span>{label}</span>
+                    <div className="npc-bar-track">
+                      <div className="npc-bar-fill" style={{ width: `${Math.round(d.traits[key] * 100)}%` }} />
+                    </div>
+                    <b>{Math.round(d.traits[key] * 100)}</b>
+                  </div>
+                ))}
+              </div>
+
+              <div className="npc-bar-group is-focus">
+                {focusLabels.map(([key, label]) => (
+                  <div key={key} className="npc-bar-row">
+                    <span>{label}</span>
+                    <div className="npc-bar-track">
+                      <div className="npc-bar-fill is-focus" style={{ width: `${Math.round(d.focus[key] * 100)}%` }} />
+                    </div>
+                    <b>{Math.round(d.focus[key] * 100)}</b>
+                  </div>
+                ))}
+              </div>
+
+              <div className="npc-dossier-learning">
+                <span className="npc-learning-badge">{d.learningStage} · {formatNumber(d.xp)} XP</span>
+                <span>Raides {d.raidsWon}V/{d.raidsLost}D</span>
+                <span>Defesas {d.defensesWon}V/{d.defensesLost}D</span>
+                <span>Saques {formatNumber(d.looted)}</span>
+                <span>Perdas {formatNumber(d.lostValue)}</span>
+              </div>
+
+              <div className="npc-dossier-last">
+                {d.lastAction}
+                {d.grudgeName ? ` · Rancor de ${d.grudgeName}` : ""}
+              </div>
+            </article>
+          ))}
         </div>
       </div>
     );
@@ -2221,6 +2358,7 @@ export default function App() {
                     ["fleet", "Frota"],
                     ["galaxy", "Galáxia"],
                     ["ranking", "Ranking"],
+                    ["npcs", "IA NPCs"],
                     ["reports", "Relatórios"],
                     ["dark_market", "Comércio MN"],
                   ] as [DockTab, string][]
@@ -2318,6 +2456,8 @@ export default function App() {
                   renderGalaxyTab()
                 ) : activeTab === "ranking" ? (
                   renderRankingTab()
+                ) : activeTab === "npcs" ? (
+                  renderNpcTab()
                 ) : activeTab === "dark_market" ? (
                   renderDarkMarketTab()
                 ) : (
