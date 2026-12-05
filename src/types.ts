@@ -221,6 +221,7 @@ export type TechId =
   | "armour_tech";
 
 export type ShipId =
+  // 14 Classic & Utility/Core Hulls
   | "small_cargo"
   | "large_cargo"
   | "light_fighter"
@@ -234,7 +235,183 @@ export type ShipId =
   | "recycler"
   | "espionage_probe"
   | "colony_ship"
-  | "solar_satellite";
+  | "solar_satellite"
+  // 86 Specialized 4X Combat Ships (Total = 100 Models)
+  | "interceptor_dart"
+  | "interceptor_wasp"
+  | "interceptor_spark"
+  | "interceptor_raptor"
+  | "interceptor_vortex"
+  | "interceptor_phantom"
+  | "interceptor_needle"
+  | "interceptor_nova"
+  | "interceptor_talon"
+  | "interceptor_specter"
+  | "corvette_lance"
+  | "corvette_aegis"
+  | "corvette_pulse"
+  | "corvette_viper"
+  | "corvette_hydra"
+  | "corvette_siren"
+  | "corvette_cobalt"
+  | "corvette_mirage"
+  | "corvette_scarab"
+  | "corvette_tempest"
+  | "frigate_sentinel"
+  | "frigate_halberd"
+  | "frigate_bastion"
+  | "frigate_ionis"
+  | "frigate_valkyrie"
+  | "frigate_gladius"
+  | "frigate_ember"
+  | "frigate_prism"
+  | "frigate_spectre"
+  | "frigate_warden"
+  | "destroyer_hammer"
+  | "destroyer_reaper"
+  | "destroyer_kraken"
+  | "destroyer_zenith"
+  | "destroyer_hellfire"
+  | "destroyer_tempest"
+  | "destroyer_maelstrom"
+  | "destroyer_typhoon"
+  | "destroyer_sabre"
+  | "destroyer_monolith"
+  | "cruiser_sovereign"
+  | "cruiser_centurion"
+  | "cruiser_nebula"
+  | "cruiser_aurora"
+  | "cruiser_nemesis"
+  | "cruiser_helios"
+  | "cruiser_phalanx"
+  | "cruiser_orion"
+  | "cruiser_paladin"
+  | "cruiser_chronos"
+  | "carrier_hive"
+  | "carrier_nexus"
+  | "carrier_matrix"
+  | "carrier_swarmlord"
+  | "carrier_ark"
+  | "carrier_prowler"
+  | "carrier_horizon"
+  | "carrier_celestis"
+  | "battleship_goliath"
+  | "battleship_sovereign"
+  | "battleship_prometheus"
+  | "battleship_odin"
+  | "battleship_hyperion"
+  | "battleship_atlas"
+  | "battleship_leonidas"
+  | "battleship_imperator"
+  | "dreadnought_colossus"
+  | "dreadnought_behemoth"
+  | "dreadnought_leviathan"
+  | "dreadnought_apocalypse"
+  | "dreadnought_nemesis"
+  | "dreadnought_omega"
+  | "dreadnought_abyss"
+  | "dreadnought_judgment"
+  | "support_medic"
+  | "support_relay"
+  | "support_jammer"
+  | "support_recharge"
+  | "support_tactician"
+  | "support_beacon"
+  | "siege_tremor"
+  | "siege_quasar"
+  | "siege_cataclysm"
+  | "siege_sunburst"
+  | "siege_annihilator"
+  | "siege_oblivion";
+
+export type ShipClass =
+  | "utility"
+  | "interceptor"
+  | "corvette"
+  | "frigate"
+  | "destroyer"
+  | "cruiser"
+  | "carrier"
+  | "battleship"
+  | "dreadnought"
+  | "support"
+  | "siege";
+
+export type EquipmentCategory = "weapon" | "armor" | "item";
+
+export type EquipmentRarity = "common" | "uncommon" | "rare" | "epic" | "legendary";
+
+export type TacticalStance =
+  | "auto_balanced"
+  | "auto_aggressive"
+  | "auto_defensive"
+  | "semi_focus_weak"
+  | "semi_focus_heavy"
+  | "semi_flank"
+  | "semi_support";
+
+export type FormationRow = "front" | "mid" | "back";
+
+export interface EquipmentBonuses {
+  flatAttack?: number;
+  attackPct?: number;
+  hullPct?: number;
+  shieldPct?: number;
+  armorFlat?: number;
+  shieldRegenPct?: number;
+  initiative?: number;
+  critPct?: number;
+  evasionPct?: number;
+  shieldPiercePct?: number;
+  rapidfireBonus?: number;
+  teamAuraPct?: number;
+  lifestealPct?: number;
+  cargoPct?: number;
+}
+
+export interface EquipmentDef {
+  id: string;
+  name: string;
+  shortName: string;
+  category: EquipmentCategory;
+  rarity: EquipmentRarity;
+  description: string;
+  cost: ResourceBundle;
+  costDarkMatter?: number;
+  sellValue: ResourceBundle;
+  bonuses: EquipmentBonuses;
+  dropWeight: number;
+}
+
+export interface OwnedEquipmentItem {
+  uid: string;
+  defId: string;
+  acquiredAt: number;
+  source: "market" | "expedition" | "recycle" | "combat" | "starter";
+}
+
+export interface OwnedShipInstance {
+  id: string;
+  shipId: ShipId;
+  serial: number;
+  planetId: string;
+  level: number;
+  maxSlots: number;
+  equippedItemUids: string[];
+  stance: TacticalStance;
+  row: FormationRow;
+  inFlightFleetId?: string | null;
+  battles?: number;
+  kills?: number;
+  createdAt: number;
+}
+
+export interface MarketEquipmentOffer {
+  offerId: string;
+  defId: string;
+  discountPct: number;
+  stock: number;
+}
 
 export type DefenseId =
   | "rocket_launcher"
@@ -442,6 +619,9 @@ export interface FleetMission {
   targetPlanetId: string | null;
   targetName: string;
   ships: Partial<Record<ShipId, number>>;
+  shipInstanceIds?: string[];
+  tacticalMode?: "auto" | "semi_auto";
+  priorityTarget?: ShipClass | "weakest" | "strongest" | "balanced";
   cargo: ResourceBundle;
   fuelUsed: number;
   departedAt: number;
@@ -480,6 +660,7 @@ export interface CombatRoundSummary {
   defenderPower: number;
   attackerRemainingCount: number;
   defenderRemainingCount: number;
+  tacticalEvents?: string[];
 }
 
 export interface UniverseReport {
@@ -492,6 +673,9 @@ export interface UniverseReport {
   summary: string;
   outcome?: "attacker_win" | "defender_win" | "draw";
   loot?: ResourceBundle;
+  lootedEquipment?: string[];
+  tacticalMode?: "auto" | "semi_auto";
+  tacticalHighlights?: string[];
   debrisCreated?: DebrisField;
   attackerLosses?: ResourceBundle;
   defenderLosses?: ResourceBundle;
@@ -543,6 +727,11 @@ export interface PlayerEmpireState {
   techs: Record<TechId, number>;
   researchQueue: ResearchQueueItem | null;
   planetIds: string[];
+  fleetRoster?: OwnedShipInstance[];
+  equipmentInventory?: OwnedEquipmentItem[];
+  marketOffers?: MarketEquipmentOffer[];
+  marketRefreshAt?: number;
+  nextShipSerial?: number;
   reports: UniverseReport[];
   isNpc?: boolean;
   honor?: number;

@@ -53,6 +53,15 @@ class SciFiAudioSynth {
     this.tone(720, 480, 0.065, "triangle", 0.045);
   }
 
+  playExpand(): void {
+    this.tone(360, 640, 0.11, "triangle", 0.05);
+    window.setTimeout(() => this.tone(660, 960, 0.13, "sine", 0.04), 60);
+  }
+
+  playCollapse(): void {
+    this.tone(620, 340, 0.09, "triangle", 0.04);
+  }
+
   playBuildStart(): void {
     this.tone(240, 520, 0.14, "sawtooth", 0.055);
     window.setTimeout(() => this.tone(520, 780, 0.16, "triangle", 0.05), 85);

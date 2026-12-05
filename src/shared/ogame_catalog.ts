@@ -11,6 +11,10 @@ import type {
   ShipId,
   TechId,
 } from "../types";
+import { SHIP_DEFS, type ShipDef, type UnitCombatStats } from "./ships_catalog_100";
+
+export * from "./ships_catalog_100";
+export * from "./equipment_catalog";
 
 /**
  * Velocidade do Universo ("Speed"): multiplicador global do servidor escolhido
@@ -63,27 +67,6 @@ export interface TechDef {
   description: string;
   baseCost: ResourceBundle;
   costFactor: number;
-  requires?: CostRequirement;
-}
-
-export interface UnitCombatStats {
-  hull: number;
-  shield: number;
-  attack: number;
-  rapidfire?: Partial<Record<ShipId | DefenseId, number>>;
-}
-
-export interface ShipDef {
-  id: ShipId;
-  name: string;
-  shortName: string;
-  description: string;
-  cost: ResourceBundle;
-  baseSpeed: number;
-  drive: "combustion" | "impulse" | "hyperspace" | "none";
-  cargo: number;
-  fuelPerDistance: number;
-  stats: UnitCombatStats;
   requires?: CostRequirement;
 }
 
@@ -390,230 +373,6 @@ export const TECH_DEFS: Record<TechId, TechDef> = {
   },
 };
 
-export const SHIP_DEFS: Record<ShipId, ShipDef> = {
-  small_cargo: {
-    id: "small_cargo",
-    name: "Cargueiro Pequeno",
-    shortName: "Carg. Pequeno",
-    description: "Transporte ágil de carga e saque rápido entre sistemas.",
-    cost: { metal: 2000, crystal: 2000, deuterium: 0 },
-    baseSpeed: 5000,
-    drive: "combustion",
-    cargo: 5000,
-    fuelPerDistance: 10,
-    stats: { hull: 400, shield: 10, attack: 5 },
-    requires: { buildings: { shipyard: 2 }, techs: { combustion_drive: 2 } },
-  },
-  large_cargo: {
-    id: "large_cargo",
-    name: "Cargueiro Grande",
-    shortName: "Carg. Grande",
-    description: "Cargueiro pesado de alta capacidade logística.",
-    cost: { metal: 6000, crystal: 6000, deuterium: 0 },
-    baseSpeed: 7500,
-    drive: "combustion",
-    cargo: 25000,
-    fuelPerDistance: 50,
-    stats: { hull: 1200, shield: 25, attack: 5 },
-    requires: { buildings: { shipyard: 4 }, techs: { combustion_drive: 6 } },
-  },
-  light_fighter: {
-    id: "light_fighter",
-    name: "Caça Ligeiro",
-    shortName: "Caça Ligeiro",
-    description: "Interceptador rápido de baixo custo, ideal em enxames de cobertura.",
-    cost: { metal: 3000, crystal: 1000, deuterium: 0 },
-    baseSpeed: 12500,
-    drive: "combustion",
-    cargo: 50,
-    fuelPerDistance: 20,
-    stats: { hull: 400, shield: 10, attack: 50, rapidfire: { espionage_probe: 5, solar_satellite: 5 } },
-    requires: { buildings: { shipyard: 1 }, techs: { combustion_drive: 1 } },
-  },
-  heavy_fighter: {
-    id: "heavy_fighter",
-    name: "Caça Pesado",
-    shortName: "Caça Pesado",
-    description: "Caça blindado com canhões laser reforçados.",
-    cost: { metal: 6000, crystal: 4000, deuterium: 0 },
-    baseSpeed: 10000,
-    drive: "impulse",
-    cargo: 100,
-    fuelPerDistance: 75,
-    stats: { hull: 1000, shield: 25, attack: 150, rapidfire: { small_cargo: 3, espionage_probe: 5, solar_satellite: 5 } },
-    requires: { buildings: { shipyard: 3 }, techs: { armour_tech: 2, impulse_drive: 2 } },
-  },
-  cruiser: {
-    id: "cruiser",
-    name: "Cruzador",
-    shortName: "Cruzador",
-    description: "Belonave veloz devastadora contra enxames de caças ligeiros.",
-    cost: { metal: 20000, crystal: 7000, deuterium: 2000 },
-    baseSpeed: 15000,
-    drive: "impulse",
-    cargo: 800,
-    fuelPerDistance: 300,
-    stats: { hull: 2700, shield: 50, attack: 400, rapidfire: { light_fighter: 6, rocket_launcher: 10, espionage_probe: 5, solar_satellite: 5 } },
-    requires: { buildings: { shipyard: 5 }, techs: { impulse_drive: 4, ion_tech: 2 } },
-  },
-  battleship: {
-    id: "battleship",
-    name: "Nave de Batalha",
-    shortName: "Nave Batalha",
-    description: "Espinha dorsal da frota de guerra pesada com grande poder de fogo.",
-    cost: { metal: 45000, crystal: 15000, deuterium: 0 },
-    baseSpeed: 10000,
-    drive: "hyperspace",
-    cargo: 1500,
-    fuelPerDistance: 500,
-    stats: { hull: 6000, shield: 200, attack: 1000, rapidfire: { espionage_probe: 5, solar_satellite: 5 } },
-    requires: { buildings: { shipyard: 7 }, techs: { hyperspace_drive: 4 } },
-  },
-  battlecruiser: {
-    id: "battlecruiser",
-    name: "Interceptador",
-    shortName: "Interceptador",
-    description: "Caçador de frotas especializado contra naves médias e pesadas.",
-    cost: { metal: 30000, crystal: 40000, deuterium: 15000 },
-    baseSpeed: 10000,
-    drive: "hyperspace",
-    cargo: 750,
-    fuelPerDistance: 250,
-    stats: {
-      hull: 7000,
-      shield: 400,
-      attack: 700,
-      rapidfire: { small_cargo: 3, large_cargo: 3, heavy_fighter: 4, cruiser: 4, battleship: 7, espionage_probe: 5, solar_satellite: 5 },
-    },
-    requires: { buildings: { shipyard: 8 }, techs: { hyperspace_tech: 5, hyperspace_drive: 5, laser_tech: 12 } },
-  },
-  bomber: {
-    id: "bomber",
-    name: "Bombardeiro",
-    shortName: "Bombardeiro",
-    description: "Projetado para pulverizar defesas planetárias fortificadas.",
-    cost: { metal: 50000, crystal: 25000, deuterium: 15000 },
-    baseSpeed: 4000,
-    drive: "impulse",
-    cargo: 500,
-    fuelPerDistance: 700,
-    stats: {
-      hull: 7500,
-      shield: 500,
-      attack: 1000,
-      rapidfire: { rocket_launcher: 20, light_laser: 20, heavy_laser: 10, ion_cannon: 10, espionage_probe: 5, solar_satellite: 5 },
-    },
-    requires: { buildings: { shipyard: 8 }, techs: { impulse_drive: 6, plasma_tech: 5 } },
-  },
-  destroyer: {
-    id: "destroyer",
-    name: "Destruidor",
-    shortName: "Destruidor",
-    description: "Couraçado titânico que destrói interceptadores e lasers leves.",
-    cost: { metal: 60000, crystal: 50000, deuterium: 15000 },
-    baseSpeed: 5000,
-    drive: "hyperspace",
-    cargo: 2000,
-    fuelPerDistance: 1000,
-    stats: {
-      hull: 11000,
-      shield: 500,
-      attack: 2000,
-      rapidfire: { light_laser: 10, battlecruiser: 2, espionage_probe: 5, solar_satellite: 5 },
-    },
-    requires: { buildings: { shipyard: 9 }, techs: { hyperspace_drive: 6, hyperspace_tech: 5 } },
-  },
-  deathstar: {
-    id: "deathstar",
-    name: "Estrela da Morte",
-    shortName: "Estrela Morte",
-    description: "Fortaleza esférica colossal equipada com superlaser gravitacional.",
-    cost: { metal: 5000000, crystal: 4000000, deuterium: 1000000 },
-    baseSpeed: 100,
-    drive: "hyperspace",
-    cargo: 1000000,
-    fuelPerDistance: 1,
-    stats: {
-      hull: 900000,
-      shield: 50000,
-      attack: 200000,
-      rapidfire: {
-        small_cargo: 250,
-        large_cargo: 250,
-        light_fighter: 200,
-        heavy_fighter: 100,
-        cruiser: 33,
-        battleship: 30,
-        battlecruiser: 15,
-        bomber: 25,
-        destroyer: 5,
-        recycler: 250,
-        espionage_probe: 1250,
-        colony_ship: 250,
-        solar_satellite: 1250,
-        rocket_launcher: 200,
-        light_laser: 200,
-        heavy_laser: 100,
-        gauss_cannon: 50,
-        ion_cannon: 100,
-      },
-    },
-    requires: { buildings: { shipyard: 12 }, techs: { hyperspace_tech: 6, hyperspace_drive: 7 } },
-  },
-  recycler: {
-    id: "recycler",
-    name: "Reciclador",
-    shortName: "Reciclador",
-    description: "Coleta metal e cristal de campos de destroços após batalhas espaciais.",
-    cost: { metal: 10000, crystal: 6000, deuterium: 2000 },
-    baseSpeed: 2000,
-    drive: "combustion",
-    cargo: 20000,
-    fuelPerDistance: 300,
-    stats: { hull: 1600, shield: 10, attack: 1 },
-    requires: { buildings: { shipyard: 4 }, techs: { combustion_drive: 6, shielding_tech: 2 } },
-  },
-  espionage_probe: {
-    id: "espionage_probe",
-    name: "Sonda de Espionagem",
-    shortName: "Sonda",
-    description: "Drone ultrarrápido que escaneia recursos, frotas e edifícios inimigos.",
-    cost: { metal: 0, crystal: 1000, deuterium: 0 },
-    baseSpeed: 100000000,
-    drive: "combustion",
-    cargo: 5,
-    fuelPerDistance: 1,
-    stats: { hull: 100, shield: 0, attack: 0 },
-    requires: { buildings: { shipyard: 3 }, techs: { combustion_drive: 3, espionage_tech: 2 } },
-  },
-  colony_ship: {
-    id: "colony_ship",
-    name: "Nave Colonizadora",
-    shortName: "Colonizadora",
-    description: "Arca orbital capaz de fundar uma nova colônia planetária permanente.",
-    cost: { metal: 10000, crystal: 20000, deuterium: 10000 },
-    baseSpeed: 2500,
-    drive: "impulse",
-    cargo: 7500,
-    fuelPerDistance: 1000,
-    stats: { hull: 3000, shield: 100, attack: 50 },
-    requires: { buildings: { shipyard: 4 }, techs: { impulse_drive: 3 } },
-  },
-  solar_satellite: {
-    id: "solar_satellite",
-    name: "Satélite Solar",
-    shortName: "Sat. Solar",
-    description: "Estacionado em órbita para gerar energia bônus ao planeta.",
-    cost: { metal: 0, crystal: 2000, deuterium: 500 },
-    baseSpeed: 0,
-    drive: "none",
-    cargo: 0,
-    fuelPerDistance: 0,
-    stats: { hull: 200, shield: 1, attack: 1 },
-    requires: { buildings: { shipyard: 1 } },
-  },
-};
-
 export const DEFENSE_DEFS: Record<DefenseId, DefenseDef> = {
   rocket_launcher: {
     id: "rocket_launcher",
@@ -793,23 +552,6 @@ export const TECH_ORDER: TechId[] = [
   "weapons_tech",
   "shielding_tech",
   "armour_tech",
-];
-
-export const SHIP_ORDER: ShipId[] = [
-  "small_cargo",
-  "large_cargo",
-  "light_fighter",
-  "heavy_fighter",
-  "cruiser",
-  "battleship",
-  "battlecruiser",
-  "bomber",
-  "destroyer",
-  "deathstar",
-  "recycler",
-  "espionage_probe",
-  "colony_ship",
-  "solar_satellite",
 ];
 
 export const DEFENSE_ORDER: DefenseId[] = [

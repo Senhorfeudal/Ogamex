@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import url from "node:url";
 import {
+  applyDiscountToCost,
   BUILDING_DEFS,
   BUILDING_ORDER,
   checkRequirements,
@@ -15,14 +16,22 @@ import {
   DEFAULT_UNIVERSE_SPEED,
   DEFENSE_DEFS,
   DEFENSE_ORDER,
+  EQUIPMENT_DEFS,
+  EQUIPMENT_ORDER,
   formatCoords,
   GALAXY_COUNT,
   getBuildingBuildDurationMs,
   getBuildingUpgradeCost,
+  getEquipmentRarityLabel,
   getResearchDurationMs,
+  getShipSellRefund,
+  getShipUpgradeLevelCost,
   getTechUpgradeCost,
   getUnitBuildDurationMs,
+  isCombatFleetShip,
+  MAX_FLEET_SHIPS,
   normalizeUniverseSpeed,
+  rollRandomEquipmentDrop,
   SHIP_DEFS,
   SHIP_ORDER,
   SLOTS_PER_SYSTEM,
@@ -30,6 +39,10 @@ import {
   TECH_DEFS,
   TECH_ORDER,
 } from "./shared/ogame_catalog";
+import {
+  computeShipInstanceStats,
+  runTacticalAutoBattle,
+} from "./shared/tactical_autobattler";
 import {
   combatHonorDelta,
   honorTitle,
@@ -59,19 +72,25 @@ import type {
   DefenseId,
   FleetMission,
   FleetMissionKind,
+  FormationRow,
   GalaxySlotView,
   IncomingFleetView,
+  MarketEquipmentOffer,
   NpcBattleLearning,
   NpcDossierView,
   NpcProfile,
   NpcTier,
   OgameClientSnapshot,
+  OwnedEquipmentItem,
+  OwnedShipInstance,
   PlanetBiome,
   PlanetState,
   PlayerEmpireState,
   RankingEntry,
   ResourceBundle,
+  ShipClass,
   ShipId,
+  TacticalStance,
   TechId,
   UniverseReport,
 } from "./types";
@@ -79,6 +98,17 @@ import type {
 const MAX_GALAXIES = GALAXY_COUNT;
 const MAX_SYSTEMS = SYSTEMS_PER_GALAXY;
 const EXPEDITION_POSITION = 16;
+const MARKET_REFRESH_INTERVAL_MS = 10 * 60_000;
+const VALID_STANCES = new Set<TacticalStance>([
+  "auto_balanced",
+  "auto_aggressive",
+  "auto_defensive",
+  "semi_focus_weak",
+  "semi_focus_heavy",
+  "semi_flank",
+  "semi_support",
+]);
+const VALID_ROWS = new Set<FormationRow>(["front", "mid", "back"]);
 
 // Cadência da IA dos NPCs (tempo real). O limite diário por jogador evita que
 // uma noite offline vire uma avalanche de ataques.
@@ -268,16 +298,48 @@ function npcAttackerFloor(tier: NpcTier): number {
 }
 
 function isCombatShip(id: ShipId): boolean {
-  return (
-    id === "light_fighter" ||
-    id === "heavy_fighter" ||
-    id === "cruiser" ||
-    id === "battleship" ||
-    id === "battlecruiser" ||
-    id === "bomber" ||
-    id === "destroyer" ||
-    id === "deathstar"
-  );
+  return isCombatFleetShip(id);
+}
+
+function createEquipmentItem(
+  defId: string,
+  source: OwnedEquipmentItem["source"],
+  now: number,
+): OwnedEquipmentItem {
+  return {
+    uid: `eq_${nodeCrypto.randomBytes(5).toString("hex")}`,
+    defId,
+    acquiredAt: now,
+    source,
+  };
+}
+
+function generateMarketOffers(): MarketEquipmentOffer[] {
+  const weapons = EQUIPMENT_ORDER.filter((id) => EQUIPMENT_DEFS[id].category === "weapon");
+  const armors = EQUIPMENT_ORDER.filter((id) => EQUIPMENT_DEFS[id].category === "armor");
+  const items = EQUIPMENT_ORDER.filter((id) => EQUIPMENT_DEFS[id].category === "item");
+  const pickedIds = new Set<string>();
+
+  const pickOne = (pool: string[]) => {
+    if (pool.length === 0) return;
+    const choice = pool[Math.floor(Math.random() * pool.length)];
+    pickedIds.add(choice);
+  };
+
+  pickOne(weapons);
+  pickOne(armors);
+  pickOne(items);
+  while (pickedIds.size < Math.min(6, EQUIPMENT_ORDER.length)) {
+    const def = rollRandomEquipmentDrop({ bonusRareWeight: 4 });
+    pickedIds.add(def.id);
+  }
+
+  return Array.from(pickedIds).map((defId) => ({
+    offerId: `mkt_${nodeCrypto.randomBytes(4).toString("hex")}`,
+    defId,
+    discountPct: 10 + Math.floor(Math.random() * 16),
+    stock: 1 + (Math.random() < 0.35 ? 1 : 0),
+  }));
 }
 
 export interface UniverseUpdateEvent {
@@ -359,6 +421,7 @@ export class OgameUniverseStore {
       planet.ships = { ...emptyShips(), ...(planet.ships ?? {}) };
       planet.defenses = { ...emptyDefenses(), ...(planet.defenses ?? {}) };
     }
+    const now = Date.now();
     for (const player of Object.values(raw.players)) {
       player.techs = { ...emptyTechs(), ...(player.techs ?? {}) };
       if (typeof player.darkMatter !== "number" || !Number.isFinite(player.darkMatter)) {
@@ -383,12 +446,113 @@ export class OgameUniverseStore {
           const tier = this.npcTierFromState(raw, player) ?? "pirate";
           player.npcProfile = createNpcProfile(player.id, tier);
         }
+      } else {
+        this.ensureHumanFleetState(player, raw.planets, now);
       }
     }
     raw.attackLog = Array.isArray(raw.attackLog) ? raw.attackLog : [];
-    raw.lastNpcAiAt = typeof raw.lastNpcAiAt === "number" ? raw.lastNpcAiAt : Date.now();
+    raw.lastNpcAiAt = typeof raw.lastNpcAiAt === "number" ? raw.lastNpcAiAt : now;
     raw.lastNpcAttackAt =
-      typeof raw.lastNpcAttackAt === "number" ? raw.lastNpcAttackAt : Date.now();
+      typeof raw.lastNpcAttackAt === "number" ? raw.lastNpcAttackAt : now;
+  }
+
+  private ensureHumanFleetState(
+    player: PlayerEmpireState,
+    planetsMap: Record<string, PlanetState>,
+    now: number,
+  ): void {
+    if (player.isNpc) return;
+    if (!Array.isArray(player.equipmentInventory)) {
+      player.equipmentInventory = [
+        createEquipmentItem("wep_pulse_laser_1", "starter", now),
+        createEquipmentItem("arm_titanium_plates", "starter", now),
+      ];
+    }
+    if (!Array.isArray(player.fleetRoster)) {
+      player.fleetRoster = [];
+      let serial = Math.max(1, player.nextShipSerial ?? 1);
+      for (const pid of player.planetIds) {
+        const p = planetsMap[pid];
+        if (!p) continue;
+        for (const sId of SHIP_ORDER) {
+          if (!isCombatFleetShip(sId)) continue;
+          const cnt = Math.max(0, p.ships[sId] ?? 0);
+          for (let i = 0; i < cnt && player.fleetRoster.length < MAX_FLEET_SHIPS; i++) {
+            const def = SHIP_DEFS[sId];
+            player.fleetRoster.push({
+              id: `shp_${nodeCrypto.randomBytes(5).toString("hex")}`,
+              shipId: sId,
+              serial: serial++,
+              planetId: pid,
+              level: 1,
+              maxSlots: def.baseSlots,
+              equippedItemUids: [],
+              stance: "auto_balanced",
+              row: def.preferredRow,
+              inFlightFleetId: null,
+              battles: 0,
+              kills: 0,
+              createdAt: now,
+            });
+          }
+        }
+      }
+      player.nextShipSerial = serial;
+    }
+    if (typeof player.nextShipSerial !== "number" || !Number.isFinite(player.nextShipSerial)) {
+      const maxSerial = player.fleetRoster.reduce((acc, s) => Math.max(acc, s.serial), 0);
+      player.nextShipSerial = maxSerial + 1;
+    }
+    if (!Array.isArray(player.marketOffers) || now >= (player.marketRefreshAt ?? 0)) {
+      player.marketOffers = generateMarketOffers();
+      player.marketRefreshAt = now + MARKET_REFRESH_INTERVAL_MS;
+    }
+  }
+
+  private getQueuedCombatShipsCount(player: PlayerEmpireState): number {
+    let total = 0;
+    for (const pid of player.planetIds) {
+      const p = this.state.planets[pid];
+      if (!p) continue;
+      for (const job of p.shipyardQueue) {
+        if (job.kind === "ship" && isCombatFleetShip(job.unitId as ShipId)) {
+          total += job.quantity;
+        }
+      }
+    }
+    return total;
+  }
+
+  private spawnCombatShipInstance(
+    player: PlayerEmpireState,
+    planetId: string,
+    shipId: ShipId,
+    now: number,
+  ): OwnedShipInstance | null {
+    if (player.isNpc || !isCombatFleetShip(shipId)) return null;
+    this.ensureHumanFleetState(player, this.state.planets, now);
+    const roster = player.fleetRoster!;
+    if (roster.length >= MAX_FLEET_SHIPS) return null;
+    const def = SHIP_DEFS[shipId];
+    const serial = player.nextShipSerial ?? 1;
+    player.nextShipSerial = serial + 1;
+    const inst: OwnedShipInstance = {
+      id: `shp_${nodeCrypto.randomBytes(5).toString("hex")}`,
+      shipId,
+      serial,
+      planetId,
+      level: 1,
+      maxSlots: def.baseSlots,
+      equippedItemUids: [],
+      stance: "auto_balanced",
+      row: def.preferredRow,
+      inFlightFleetId: null,
+      battles: 0,
+      kills: 0,
+      createdAt: now,
+    };
+    roster.push(inst);
+    return inst;
   }
 
   private migrateV1(raw: PersistedUniverse): PersistedUniverse {
@@ -670,6 +834,14 @@ export class OgameUniverseStore {
       techs,
       researchQueue: null,
       planetIds: [planetId],
+      fleetRoster: [],
+      equipmentInventory: [
+        createEquipmentItem("wep_pulse_laser_1", "starter", now),
+        createEquipmentItem("arm_titanium_plates", "starter", now),
+      ],
+      marketOffers: generateMarketOffers(),
+      marketRefreshAt: now + MARKET_REFRESH_INTERVAL_MS,
+      nextShipSerial: 1,
       reports: [
         {
           id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
@@ -679,7 +851,7 @@ export class OgameUniverseStore {
           read: false,
           coords,
           summary:
-            "Bem-vindo ao Ogamex Pro! Construa sua Mina de Metal, Mina de Cristal e Planta Solar, desbloqueie o Hangar e explore a Galáxia em blocos 3D.",
+            "Bem-vindo ao Ogamex Pro 4X! Construa até 10 naves de combate únicas no Hangar, equipe armas/blindagens e explore ou batalhe pela Galáxia.",
         },
       ],
       isNpc: false,
@@ -818,9 +990,13 @@ export class OgameUniverseStore {
 
       while (planet.shipyardQueue.length > 0 && now >= planet.shipyardQueue[0].nextUnitAt) {
         const job = planet.shipyardQueue[0];
+        const owner = this.state.players[planet.ownerId];
         if (job.kind === "ship") {
           const sId = job.unitId as ShipId;
           planet.ships[sId] = (planet.ships[sId] ?? 0) + 1;
+          if (owner && !owner.isNpc && isCombatFleetShip(sId)) {
+            this.spawnCombatShipInstance(owner, planet.id, sId, job.nextUnitAt);
+          }
         } else {
           const dId = job.unitId as DefenseId;
           planet.defenses[dId] = (planet.defenses[dId] ?? 0) + 1;
@@ -837,7 +1013,6 @@ export class OgameUniverseStore {
         } else {
           job.nextUnitAt += job.unitDurationMs;
         }
-        const owner = this.state.players[planet.ownerId];
         if (owner) {
           this.recalculatePlayerPoints(owner);
           affected.add(owner.id);
@@ -1664,6 +1839,14 @@ export class OgameUniverseStore {
       home.resources.crystal += fleet.cargo.crystal;
       home.resources.deuterium += fleet.cargo.deuterium;
     }
+    if (owner && owner.fleetRoster) {
+      for (const inst of owner.fleetRoster) {
+        if (inst.inFlightFleetId === fleet.id) {
+          inst.inFlightFleetId = null;
+          if (home) inst.planetId = home.id;
+        }
+      }
+    }
     if (owner) {
       this.recalculatePlayerPoints(owner);
       affected.add(owner.id);
@@ -1708,6 +1891,14 @@ export class OgameUniverseStore {
         this.accruePlanetResources(target, now);
         for (const [sId, count] of Object.entries(fleet.ships) as [ShipId, number][]) {
           if (count > 0) target.ships[sId] = (target.ships[sId] ?? 0) + count;
+        }
+        if (attacker.fleetRoster) {
+          for (const inst of attacker.fleetRoster) {
+            if (inst.inFlightFleetId === fleet.id) {
+              inst.planetId = target.id;
+              inst.inFlightFleetId = null;
+            }
+          }
         }
         target.resources.metal += fleet.cargo.metal;
         target.resources.crystal += fleet.cargo.crystal;
@@ -1761,6 +1952,14 @@ export class OgameUniverseStore {
         for (const [sId, count] of Object.entries(fleet.ships) as [ShipId, number][]) {
           if (count > 0) newPlanet.ships[sId] = (newPlanet.ships[sId] ?? 0) + count;
         }
+        if (attacker.fleetRoster) {
+          for (const inst of attacker.fleetRoster) {
+            if (inst.inFlightFleetId === fleet.id) {
+              inst.planetId = newId;
+              inst.inFlightFleetId = null;
+            }
+          }
+        }
         this.state.planets[newId] = newPlanet;
         attacker.planetIds.push(newId);
         this.recalculatePlayerPoints(attacker);
@@ -1806,6 +2005,22 @@ export class OgameUniverseStore {
         if (deb.metal <= 0 && deb.crystal <= 0) delete this.state.debris[dk];
         fleet.cargo.metal += gotM;
         fleet.cargo.crystal += gotC;
+
+        const lootedEquipment: string[] = [];
+        if (!attacker.isNpc && gotM + gotC > 0) {
+          this.ensureHumanFleetState(attacker, this.state.planets, now);
+          const salvageChance = gotM + gotC >= 1500 ? 1 : Math.min(0.9, 0.55 + recCount * 0.08);
+          if (Math.random() < salvageChance) {
+            const drop = rollRandomEquipmentDrop({
+              bonusRareWeight: Math.min(10, Math.floor((gotM + gotC) / 1000)),
+            });
+            attacker.equipmentInventory!.push(createEquipmentItem(drop.id, "recycle", now));
+            lootedEquipment.push(`${drop.shortName} (${getEquipmentRarityLabel(drop.rarity)})`);
+          }
+        }
+
+        const gearTxt =
+          lootedEquipment.length > 0 ? ` · Peça resgatada: ${lootedEquipment.join(", ")}.` : "";
         this.pushReport(attacker, {
           id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
           kind: "recycle",
@@ -1813,7 +2028,8 @@ export class OgameUniverseStore {
           createdAt: now,
           read: false,
           coords: fleet.targetCoords,
-          summary: `Recicladores coletaram ${gotM} Metal e ${gotC} Cristal do campo orbital.`,
+          summary: `Recicladores coletaram ${gotM} Metal e ${gotC} Cristal do campo orbital.${gearTxt}`,
+          ...(lootedEquipment.length > 0 ? { lootedEquipment } : {}),
         });
       } else {
         this.pushReport(attacker, {
@@ -1875,12 +2091,30 @@ export class OgameUniverseStore {
     }
 
     if (fleet.mission === "expedition") {
+      if (!attacker.isNpc) {
+        this.ensureHumanFleetState(attacker, this.state.planets, now);
+      }
+      const astro = attacker.techs.astrophysics ?? 0;
+      const lootedEquipment: string[] = [];
+      const grantDrop = (minRarity: "common" | "uncommon" | "rare" = "common") => {
+        if (attacker.isNpc) return;
+        const drop = rollRandomEquipmentDrop({
+          minRarity,
+          bonusRareWeight: astro * 2,
+        });
+        attacker.equipmentInventory!.push(createEquipmentItem(drop.id, "expedition", now));
+        lootedEquipment.push(`${drop.shortName} (${getEquipmentRarityLabel(drop.rarity)})`);
+      };
+
       const roll = Math.random();
-      if (roll < 0.45) {
-        const m = Math.round(600 + Math.random() * 2600);
-        const c = Math.round(400 + Math.random() * 1600);
+      if (roll < 0.34) {
+        const m = Math.round(700 + Math.random() * 2800);
+        const c = Math.round(450 + Math.random() * 1700);
         fleet.cargo.metal += m;
         fleet.cargo.crystal += c;
+        if (Math.random() < 0.65) grantDrop("common");
+        const gearTxt =
+          lootedEquipment.length > 0 ? ` · Equipamento: ${lootedEquipment.join(", ")}.` : "";
         this.pushReport(attacker, {
           id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
           kind: "expedition",
@@ -1888,11 +2122,30 @@ export class OgameUniverseStore {
           createdAt: now,
           read: false,
           coords: fleet.targetCoords,
-          summary: `Sua frota encontrou um cargueiro abandonado contendo ${m} Metal e ${c} Cristal!`,
+          summary: `Sua frota encontrou um cargueiro abandonado com ${m} Metal e ${c} Cristal.${gearTxt}`,
+          ...(lootedEquipment.length > 0 ? { lootedEquipment } : {}),
         });
-      } else if (roll < 0.72) {
-        const dm = Math.round(40 + Math.random() * 90);
+      } else if (roll < 0.68) {
+        grantDrop(Math.random() < 0.35 ? "uncommon" : "common");
+        if (Math.random() < 0.35 + astro * 0.04) {
+          grantDrop("uncommon");
+        }
+        this.pushReport(attacker, {
+          id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
+          kind: "expedition",
+          title: `Arsenal Perdido em ${formatCoords(fleet.targetCoords)}`,
+          createdAt: now,
+          read: false,
+          coords: fleet.targetCoords,
+          summary: `Sensores descobriram cápsulas bélicas intactas! Obtido: ${lootedEquipment.join(", ")}.`,
+          lootedEquipment,
+        });
+      } else if (roll < 0.87) {
+        const dm = Math.round(45 + Math.random() * 95);
         attacker.darkMatter += dm;
+        if (Math.random() < 0.4) grantDrop("common");
+        const gearTxt =
+          lootedEquipment.length > 0 ? ` · Bônus: ${lootedEquipment.join(", ")}.` : "";
         this.pushReport(attacker, {
           id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
           kind: "expedition",
@@ -1900,30 +2153,46 @@ export class OgameUniverseStore {
           createdAt: now,
           read: false,
           coords: fleet.targetCoords,
-          summary: `Sensores coletaram +${dm} Matéria Negra de uma nebulosa instável.`,
-        });
-      } else if (roll < 0.9) {
-        const foundFighters = 1 + Math.floor(Math.random() * 3);
-        fleet.ships.light_fighter = (fleet.ships.light_fighter ?? 0) + foundFighters;
-        this.pushReport(attacker, {
-          id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
-          kind: "expedition",
-          title: `Frota à deriva recuperada em ${formatCoords(fleet.targetCoords)}`,
-          createdAt: now,
-          read: false,
-          coords: fleet.targetCoords,
-          summary: `Engenheiros reativaram ${foundFighters} Caça(s) Ligeiro(s) que agora acompanham a frota.`,
+          summary: `Sensores coletaram +${dm} Matéria Negra de uma nebulosa instável.${gearTxt}`,
+          ...(lootedEquipment.length > 0 ? { lootedEquipment } : {}),
         });
       } else {
-        this.pushReport(attacker, {
-          id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
-          kind: "expedition",
-          title: `Silêncio Cósmico em ${formatCoords(fleet.targetCoords)}`,
-          createdAt: now,
-          read: false,
-          coords: fleet.targetCoords,
-          summary: "A expedição mapeou o setor sem incidentes ou anomalias.",
-        });
+        const usedRoster =
+          (attacker.fleetRoster?.length ?? 0) + this.getQueuedCombatShipsCount(attacker);
+        if (!attacker.isNpc && usedRoster < MAX_FLEET_SHIPS) {
+          fleet.ships.light_fighter = (fleet.ships.light_fighter ?? 0) + 1;
+          const spawned = this.spawnCombatShipInstance(
+            attacker,
+            fleet.originPlanetId,
+            "light_fighter",
+            now,
+          );
+          if (spawned) {
+            spawned.inFlightFleetId = fleet.id;
+            fleet.shipInstanceIds = [...(fleet.shipInstanceIds ?? []), spawned.id];
+          }
+          this.pushReport(attacker, {
+            id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
+            kind: "expedition",
+            title: `Nave à deriva recuperada em ${formatCoords(fleet.targetCoords)}`,
+            createdAt: now,
+            read: false,
+            coords: fleet.targetCoords,
+            summary: `Engenheiros reativaram 1 Caça Ligeiro intacto que agora integra sua frota.`,
+          });
+        } else {
+          grantDrop("rare");
+          this.pushReport(attacker, {
+            id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
+            kind: "expedition",
+            title: `Relíquia Tática em ${formatCoords(fleet.targetCoords)}`,
+            createdAt: now,
+            read: false,
+            coords: fleet.targetCoords,
+            summary: `Frota no limite (${MAX_FLEET_SHIPS}/${MAX_FLEET_SHIPS}) desmontou um cruzador antigo e recuperou: ${lootedEquipment.join(", ")}.`,
+            lootedEquipment,
+          });
+        }
       }
       return this.makeReturnFleet(fleet, now);
     }
@@ -1946,11 +2215,49 @@ export class OgameUniverseStore {
       const defender = this.state.players[target.ownerId];
       if (defender) affected.add(defender.id);
 
-      const combat = this.runOgameCombat(fleet.ships, attacker.techs, target, defender?.techs ?? emptyTechs());
+      const attInstances =
+        fleet.shipInstanceIds && fleet.shipInstanceIds.length > 0 && attacker.fleetRoster
+          ? attacker.fleetRoster.filter((inst) => fleet.shipInstanceIds!.includes(inst.id))
+          : undefined;
+
+      const combat = this.runOgameCombat(
+        fleet.ships,
+        attacker.techs,
+        target,
+        defender?.techs ?? emptyTechs(),
+        {
+          attackerInstances: attInstances,
+          attackerInventory: attacker.equipmentInventory,
+          tacticalMode: fleet.tacticalMode,
+          priorityTarget: fleet.priorityTarget,
+        },
+      );
 
       fleet.ships = combat.survivingAttackerShips;
       target.ships = combat.survivingDefenderShips;
       target.defenses = combat.repairedDefenderDefenses;
+
+      // Sync attacker fleetRoster with surviving ships
+      let recoveredPodNotice = "";
+      if (fleet.shipInstanceIds && fleet.shipInstanceIds.length > 0 && attacker.fleetRoster) {
+        const survivingSet = new Set(combat.survivingAttackerInstanceIds);
+        const dispatchedSet = new Set(fleet.shipInstanceIds);
+        const beforeLen = attacker.fleetRoster.length;
+        attacker.fleetRoster = attacker.fleetRoster.filter((inst) => {
+          if (!dispatchedSet.has(inst.id)) return true;
+          if (survivingSet.has(inst.id)) {
+            inst.battles = (inst.battles ?? 0) + 1;
+            inst.kills = (inst.kills ?? 0) + (combat.killsByInstanceId[inst.id] ?? 0);
+            return true;
+          }
+          return false;
+        });
+        fleet.shipInstanceIds = fleet.shipInstanceIds.filter((id) => survivingSet.has(id));
+        const lostInstances = beforeLen - attacker.fleetRoster.length;
+        if (lostInstances > 0) {
+          recoveredPodNotice = ` Cápsulas resgataram os módulos de ${lostInstances} nave(s) abatida(s).`;
+        }
+      }
 
       if (combat.debris.metal > 0 || combat.debris.crystal > 0) {
         const dk = coordKey(fleet.targetCoords);
@@ -1962,11 +2269,28 @@ export class OgameUniverseStore {
       }
 
       const loot: ResourceBundle = { metal: 0, crystal: 0, deuterium: 0 };
+      const lootedEquipment: string[] = [];
       if (combat.outcome === "attacker_win") {
         let cap = 0;
         const hyperBonus = 1 + 0.05 * (attacker.techs.hyperspace_tech ?? 0);
+        const survivingRoster =
+          fleet.shipInstanceIds && attacker.fleetRoster
+            ? attacker.fleetRoster.filter((inst) => fleet.shipInstanceIds!.includes(inst.id))
+            : [];
+        const coveredCombatCounts: Partial<Record<ShipId, number>> = {};
+        for (const inst of survivingRoster) {
+          coveredCombatCounts[inst.shipId] = (coveredCombatCounts[inst.shipId] ?? 0) + 1;
+          cap += computeShipInstanceStats(
+            inst.shipId,
+            inst.level,
+            inst.equippedItemUids,
+            attacker.equipmentInventory ?? [],
+            attacker.techs,
+          ).cargo;
+        }
         for (const [sId, cnt] of Object.entries(fleet.ships) as [ShipId, number][]) {
-          if (cnt > 0) cap += SHIP_DEFS[sId].cargo * cnt * hyperBonus;
+          const uncovered = Math.max(0, cnt - (coveredCombatCounts[sId] ?? 0));
+          if (uncovered > 0) cap += SHIP_DEFS[sId].cargo * uncovered * hyperBonus;
         }
         const usedCap = fleet.cargo.metal + fleet.cargo.crystal + fleet.cargo.deuterium;
         const freeCap = Math.max(0, Math.floor(cap - usedCap));
@@ -1989,6 +2313,22 @@ export class OgameUniverseStore {
           fleet.cargo.metal += loot.metal;
           fleet.cargo.crystal += loot.crystal;
           fleet.cargo.deuterium += loot.deuterium;
+        }
+
+        const destroyedDefenderPreVal =
+          combat.defenderLosses.metal +
+          combat.defenderLosses.crystal +
+          combat.defenderLosses.deuterium;
+        if (!attacker.isNpc && (destroyedDefenderPreVal >= 3000 || target.isNpc)) {
+          this.ensureHumanFleetState(attacker, this.state.planets, now);
+          if (Math.random() < (destroyedDefenderPreVal >= 12000 ? 0.75 : 0.45)) {
+            const drop = rollRandomEquipmentDrop({
+              minRarity: destroyedDefenderPreVal >= 30000 ? "uncommon" : "common",
+              bonusRareWeight: Math.min(12, Math.floor(destroyedDefenderPreVal / 5000)),
+            });
+            attacker.equipmentInventory!.push(createEquipmentItem(drop.id, "combat", now));
+            lootedEquipment.push(`${drop.shortName} (${getEquipmentRarityLabel(drop.rarity)})`);
+          }
         }
       }
 
@@ -2072,14 +2412,20 @@ export class OgameUniverseStore {
         attackerLosses: combat.attackerLosses,
         defenderLosses: combat.defenderLosses,
         rounds: combat.rounds,
+        tacticalMode: fleet.tacticalMode ?? "auto",
+        tacticalHighlights: combat.tacticalHighlights,
       };
+
+      const gearLootText =
+        lootedEquipment.length > 0 ? ` · Espólio tático: ${lootedEquipment.join(", ")}.` : "";
 
       this.pushReport(attacker, {
         ...reportBase,
         id: `rep_${nodeCrypto.randomBytes(4).toString("hex")}`,
         kind: "combat",
         title: `Batalha em ${target.name} ${formatCoords(fleet.targetCoords)} — ${outcomeText}`,
-        summary: `Saque: ${loot.metal} M, ${loot.crystal} C, ${loot.deuterium} D · Destroços gerados: ${combat.debris.metal} M / ${combat.debris.crystal} C.`,
+        summary: `Saque: ${loot.metal} M, ${loot.crystal} C, ${loot.deuterium} D · Destroços: ${combat.debris.metal} M / ${combat.debris.crystal} C.${gearLootText}${recoveredPodNotice}`,
+        ...(lootedEquipment.length > 0 ? { lootedEquipment } : {}),
       });
 
       if (defender && !target.isNpc) {
@@ -2103,248 +2449,30 @@ export class OgameUniverseStore {
     attackerTechs: Record<TechId, number>,
     targetPlanet: PlanetState,
     defenderTechs: Record<TechId, number>,
-  ): {
-    outcome: "attacker_win" | "defender_win" | "draw";
-    survivingAttackerShips: Partial<Record<ShipId, number>>;
-    survivingDefenderShips: Record<ShipId, number>;
-    repairedDefenderDefenses: Record<DefenseId, number>;
-    attackerLosses: ResourceBundle;
-    defenderLosses: ResourceBundle;
-    debris: DebrisField;
-    rounds: CombatRoundSummary[];
-  } {
-    interface SimUnit {
-      side: "A" | "D";
-      kind: "ship" | "defense";
-      unitId: ShipId | DefenseId;
-      hull: number;
-      maxHull: number;
-      shield: number;
-      maxShield: number;
-      attack: number;
-      rapidfire?: Partial<Record<ShipId | DefenseId, number>>;
-      dead: boolean;
-    }
-
-    const attUnits: SimUnit[] = [];
-    const defUnits: SimUnit[] = [];
-
-    const aWep = 1 + 0.1 * (attackerTechs.weapons_tech ?? 0);
-    const aShd = 1 + 0.1 * (attackerTechs.shielding_tech ?? 0);
-    const aArm = 1 + 0.1 * (attackerTechs.armour_tech ?? 0);
-
-    const dWep = 1 + 0.1 * (defenderTechs.weapons_tech ?? 0);
-    const dShd = 1 + 0.1 * (defenderTechs.shielding_tech ?? 0);
-    const dArm = 1 + 0.1 * (defenderTechs.armour_tech ?? 0);
-
-    for (const [sId, count] of Object.entries(attackerShips) as [ShipId, number][]) {
-      const def = SHIP_DEFS[sId];
-      if (!def || !count) continue;
-      for (let i = 0; i < count; i++) {
-        attUnits.push({
-          side: "A",
-          kind: "ship",
-          unitId: sId,
-          hull: def.stats.hull * aArm,
-          maxHull: def.stats.hull * aArm,
-          shield: def.stats.shield * aShd,
-          maxShield: def.stats.shield * aShd,
-          attack: def.stats.attack * aWep,
-          rapidfire: def.stats.rapidfire,
-          dead: false,
-        });
-      }
-    }
-
-    for (const [sId, count] of Object.entries(targetPlanet.ships) as [ShipId, number][]) {
-      const def = SHIP_DEFS[sId];
-      if (!def || !count) continue;
-      for (let i = 0; i < count; i++) {
-        defUnits.push({
-          side: "D",
-          kind: "ship",
-          unitId: sId,
-          hull: def.stats.hull * dArm,
-          maxHull: def.stats.hull * dArm,
-          shield: def.stats.shield * dShd,
-          maxShield: def.stats.shield * dShd,
-          attack: def.stats.attack * dWep,
-          rapidfire: def.stats.rapidfire,
-          dead: false,
-        });
-      }
-    }
-
-    for (const [dId, count] of Object.entries(targetPlanet.defenses) as [DefenseId, number][]) {
-      const def = DEFENSE_DEFS[dId];
-      if (!def || !count) continue;
-      for (let i = 0; i < count; i++) {
-        defUnits.push({
-          side: "D",
-          kind: "defense",
-          unitId: dId,
-          hull: def.stats.hull * dArm,
-          maxHull: def.stats.hull * dArm,
-          shield: def.stats.shield * dShd,
-          maxShield: def.stats.shield * dShd,
-          attack: def.stats.attack * dWep,
-          rapidfire: def.stats.rapidfire,
-          dead: false,
-        });
-      }
-    }
-
-    const rounds: CombatRoundSummary[] = [];
-
-    const fireVolley = (shooters: SimUnit[], targets: SimUnit[]) => {
-      let shots = 0;
-      let totalPower = 0;
-      // Only living units can be targeted. Dead units must not absorb shots that
-      // should be redistributed among the remaining defenders/attackers.
-      let living = targets.filter((t) => !t.dead);
-      if (living.length === 0) return { shots, totalPower };
-
-      for (const shooter of shooters) {
-        if (shooter.attack <= 0) continue;
-        let keepFiring = true;
-        let safety = 0;
-        while (keepFiring && safety < 16) {
-          safety++;
-          living = living.filter((t) => !t.dead);
-          if (living.length === 0) break;
-          const target = living[Math.floor(Math.random() * living.length)];
-          shots++;
-          totalPower += shooter.attack;
-
-          if (shooter.attack < target.maxShield * 0.01) {
-            // Shield bounce rule
-          } else if (target.shield >= shooter.attack) {
-            target.shield -= shooter.attack;
-          } else {
-            const bleed = shooter.attack - target.shield;
-            target.shield = 0;
-            target.hull -= bleed;
-            if (target.hull <= 0) {
-              target.dead = true;
-            } else if (target.hull < target.maxHull * 0.7) {
-              const explodeChance = 1 - target.hull / target.maxHull;
-              if (Math.random() < explodeChance) {
-                target.dead = true;
-              }
-            }
-          }
-
-          const rf = shooter.rapidfire?.[target.unitId];
-          keepFiring = Boolean(rf && rf > 1 && Math.random() < (rf - 1) / rf);
-        }
-      }
-      return { shots, totalPower };
-    };
-
-    let liveA = attUnits;
-    let liveD = defUnits;
-
-    for (let r = 1; r <= 6; r++) {
-      if (liveA.length === 0 || liveD.length === 0) break;
-      for (const u of liveA) u.shield = u.maxShield;
-      for (const u of liveD) u.shield = u.maxShield;
-
-      const aVolley = fireVolley(liveA, liveD);
-      const dVolley = fireVolley(liveD, liveA);
-
-      liveA = liveA.filter((u) => !u.dead);
-      liveD = liveD.filter((u) => !u.dead);
-
-      rounds.push({
-        round: r,
-        attackerShots: aVolley.shots,
-        attackerPower: Math.round(aVolley.totalPower),
-        defenderShots: dVolley.shots,
-        defenderPower: Math.round(dVolley.totalPower),
-        attackerRemainingCount: liveA.length,
-        defenderRemainingCount: liveD.length,
-      });
-    }
-
-    const outcome: "attacker_win" | "defender_win" | "draw" =
-      liveD.length === 0 && liveA.length > 0
-        ? "attacker_win"
-        : liveA.length === 0 && liveD.length > 0
-          ? "defender_win"
-          : "draw";
-
-    const survivingAttackerShips: Partial<Record<ShipId, number>> = {};
-    for (const u of liveA) {
-      const sId = u.unitId as ShipId;
-      survivingAttackerShips[sId] = (survivingAttackerShips[sId] ?? 0) + 1;
-    }
-
-    const survivingDefenderShips = emptyShips();
-    const survivingDefenderDefenses = emptyDefenses();
-    for (const u of liveD) {
-      if (u.kind === "ship") {
-        const sId = u.unitId as ShipId;
-        survivingDefenderShips[sId] += 1;
-      } else {
-        const dId = u.unitId as DefenseId;
-        survivingDefenderDefenses[dId] += 1;
-      }
-    }
-
-    const attackerLosses: ResourceBundle = { metal: 0, crystal: 0, deuterium: 0 };
-    const defenderLosses: ResourceBundle = { metal: 0, crystal: 0, deuterium: 0 };
-    const debris: DebrisField = { metal: 0, crystal: 0 };
-
-    for (const sId of SHIP_ORDER) {
-      const lost = Math.max(0, (attackerShips[sId] ?? 0) - (survivingAttackerShips[sId] ?? 0));
-      if (lost > 0) {
-        const c = SHIP_DEFS[sId].cost;
-        attackerLosses.metal += lost * c.metal;
-        attackerLosses.crystal += lost * c.crystal;
-        attackerLosses.deuterium += lost * c.deuterium;
-        debris.metal += Math.floor(lost * c.metal * 0.3);
-        debris.crystal += Math.floor(lost * c.crystal * 0.3);
-      }
-      const defLost = Math.max(0, (targetPlanet.ships[sId] ?? 0) - (survivingDefenderShips[sId] ?? 0));
-      if (defLost > 0) {
-        const c = SHIP_DEFS[sId].cost;
-        defenderLosses.metal += defLost * c.metal;
-        defenderLosses.crystal += defLost * c.crystal;
-        defenderLosses.deuterium += defLost * c.deuterium;
-        debris.metal += Math.floor(defLost * c.metal * 0.3);
-        debris.crystal += Math.floor(defLost * c.crystal * 0.3);
-      }
-    }
-
-    const repairedDefenderDefenses = emptyDefenses();
-    for (const dId of DEFENSE_ORDER) {
-      const orig = targetPlanet.defenses[dId] ?? 0;
-      const surv = survivingDefenderDefenses[dId] ?? 0;
-      const lost = Math.max(0, orig - surv);
-      let repaired = 0;
-      for (let i = 0; i < lost; i++) {
-        if (Math.random() < 0.7) repaired++;
-      }
-      repairedDefenderDefenses[dId] = surv + repaired;
-      const permLost = lost - repaired;
-      if (permLost > 0) {
-        const c = DEFENSE_DEFS[dId].cost;
-        defenderLosses.metal += permLost * c.metal;
-        defenderLosses.crystal += permLost * c.crystal;
-        defenderLosses.deuterium += permLost * c.deuterium;
-      }
-    }
-
-    return {
-      outcome,
-      survivingAttackerShips,
-      survivingDefenderShips,
-      repairedDefenderDefenses,
-      attackerLosses,
-      defenderLosses,
-      debris,
-      rounds,
-    };
+    tacticalOpts?: {
+      attackerInstances?: OwnedShipInstance[];
+      attackerInventory?: OwnedEquipmentItem[];
+      tacticalMode?: "auto" | "semi_auto";
+      priorityTarget?: ShipClass | "weakest" | "strongest" | "balanced";
+    },
+  ) {
+    return runTacticalAutoBattle(
+      {
+        instances: tacticalOpts?.attackerInstances,
+        inventory: tacticalOpts?.attackerInventory,
+        ships: attackerShips,
+        techs: attackerTechs,
+        tacticalMode: tacticalOpts?.tacticalMode ?? "auto",
+        priorityTarget: tacticalOpts?.priorityTarget ?? "balanced",
+      },
+      {
+        ships: targetPlanet.ships,
+        defenses: targetPlanet.defenses,
+        techs: defenderTechs,
+        tacticalMode: "auto",
+        priorityTarget: "balanced",
+      },
+    );
   }
 
   getGalaxySystemView(playerId: string, galaxy: number, system: number): { galaxy: number; system: number; slots: GalaxySlotView[] } {
@@ -2463,6 +2591,7 @@ export class OgameUniverseStore {
   ): OgameClientSnapshot {
     const now = Date.now();
     const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
     this.advanceUniverse(now);
 
     const planets = player.planetIds
@@ -2672,12 +2801,31 @@ export class OgameUniverseStore {
     const now = Date.now();
     this.advanceUniverse(now);
     const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
     const planet = this.state.planets[planetId];
     if (!planet || planet.ownerId !== playerId) return { ok: false, error: "Planeta não encontrado." };
 
-    const qty = Math.max(1, Math.min(999, Math.trunc(quantity)));
+    let qty = Math.max(1, Math.min(999, Math.trunc(quantity)));
     const def = kind === "ship" ? SHIP_DEFS[unitId as ShipId] : DEFENSE_DEFS[unitId as DefenseId];
     if (!def) return { ok: false, error: "Unidade inválida." };
+
+    if (kind === "ship" && isCombatFleetShip(unitId as ShipId)) {
+      if (qty > 1) {
+        return {
+          ok: false,
+          error: "O hangar constrói apenas 1 nave de combate por ordem.",
+        };
+      }
+      qty = 1;
+      const ownedCount = player.fleetRoster?.length ?? 0;
+      const queuedCount = this.getQueuedCombatShipsCount(player);
+      if (ownedCount + queuedCount + 1 > MAX_FLEET_SHIPS) {
+        return {
+          ok: false,
+          error: `Limite máximo de ${MAX_FLEET_SHIPS} naves de combate atingido (${ownedCount} na frota + ${queuedCount} em construção). Venda uma nave para liberar vaga.`,
+        };
+      }
+    }
 
     if (kind === "defense") {
       const dDef = DEFENSE_DEFS[unitId as DefenseId];
@@ -2731,6 +2879,251 @@ export class OgameUniverseStore {
     return { ok: true };
   }
 
+  upgradeShipInstance(
+    playerId: string,
+    planetId: string,
+    instanceId: string,
+  ): { ok: true; message: string } | { ok: false; error: string } {
+    const now = Date.now();
+    this.advanceUniverse(now);
+    const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
+    const inst = player.fleetRoster?.find((s) => s.id === instanceId);
+    if (!inst) return { ok: false, error: "Nave não encontrada na sua frota." };
+    if (inst.inFlightFleetId) return { ok: false, error: "Não é possível evoluir uma nave em voo." };
+    if (inst.level >= 10) return { ok: false, error: "Nave já está no nível máximo (Nv.10)." };
+
+    const payPlanet = this.state.planets[planetId] ?? this.state.planets[inst.planetId];
+    if (!payPlanet || payPlanet.ownerId !== playerId) {
+      return { ok: false, error: "Planeta inválido para custear a melhoria." };
+    }
+
+    const cost = getShipUpgradeLevelCost(inst.shipId, inst.level);
+    if (
+      payPlanet.resources.metal < cost.metal ||
+      payPlanet.resources.crystal < cost.crystal ||
+      payPlanet.resources.deuterium < cost.deuterium
+    ) {
+      return { ok: false, error: "Recursos insuficientes para evoluir esta nave." };
+    }
+
+    payPlanet.resources.metal -= cost.metal;
+    payPlanet.resources.crystal -= cost.crystal;
+    payPlanet.resources.deuterium -= cost.deuterium;
+
+    const def = SHIP_DEFS[inst.shipId];
+    inst.level += 1;
+    inst.maxSlots = Math.min(def.maxSlots, def.baseSlots + (inst.level - 1));
+    this.recalculatePlayerPoints(player);
+    this.schedulePersist();
+    return {
+      ok: true,
+      message: `${def.shortName} #${inst.serial} evoluída para Nv.${inst.level} (${inst.maxSlots} slots)!`,
+    };
+  }
+
+  sellShipInstance(
+    playerId: string,
+    instanceId: string,
+  ): { ok: true; refund: ResourceBundle; message: string } | { ok: false; error: string } {
+    const now = Date.now();
+    this.advanceUniverse(now);
+    const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
+    const roster = player.fleetRoster ?? [];
+    const idx = roster.findIndex((s) => s.id === instanceId);
+    if (idx === -1) return { ok: false, error: "Nave não encontrada na frota." };
+
+    const inst = roster[idx];
+    if (inst.inFlightFleetId) return { ok: false, error: "Recolha a nave antes de vendê-la." };
+
+    const refund = getShipSellRefund(inst.shipId, inst.level);
+    const dockPlanet =
+      this.state.planets[inst.planetId] ?? this.state.planets[player.planetIds[0] ?? ""];
+    if (dockPlanet) {
+      dockPlanet.resources.metal += refund.metal;
+      dockPlanet.resources.crystal += refund.crystal;
+      dockPlanet.resources.deuterium += refund.deuterium;
+      dockPlanet.ships[inst.shipId] = Math.max(0, (dockPlanet.ships[inst.shipId] ?? 0) - 1);
+    }
+
+    const def = SHIP_DEFS[inst.shipId];
+    const returnedCount = inst.equippedItemUids.length;
+    roster.splice(idx, 1);
+    this.recalculatePlayerPoints(player);
+    this.schedulePersist();
+    return {
+      ok: true,
+      refund,
+      message: `${def.shortName} #${inst.serial} vendida (+${refund.metal} M, +${refund.crystal} C, +${refund.deuterium} D).${returnedCount > 0 ? ` ${returnedCount} módulo(s) devolvido(s) ao arsenal.` : ""}`,
+    };
+  }
+
+  configureShipInstance(
+    playerId: string,
+    instanceId: string,
+    opts: {
+      equipUid?: string;
+      unequipUid?: string;
+      stance?: TacticalStance;
+      row?: FormationRow;
+    },
+  ): { ok: true } | { ok: false; error: string } {
+    const now = Date.now();
+    this.advanceUniverse(now);
+    const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
+    const roster = player.fleetRoster ?? [];
+    const inst = roster.find((s) => s.id === instanceId);
+    if (!inst) return { ok: false, error: "Nave não encontrada." };
+    if (inst.inFlightFleetId) {
+      return { ok: false, error: "Não é possível reconfigurar uma nave durante missão." };
+    }
+
+    if (opts.unequipUid) {
+      inst.equippedItemUids = inst.equippedItemUids.filter((u) => u !== opts.unequipUid);
+    }
+
+    if (opts.equipUid) {
+      const owned = player.equipmentInventory?.find((i) => i.uid === opts.equipUid);
+      if (!owned) return { ok: false, error: "Equipamento não encontrado no arsenal." };
+      const alreadyHere = inst.equippedItemUids.includes(opts.equipUid);
+      if (!alreadyHere) {
+        const equippedElsewhere = roster.some(
+          (other) => other.id !== inst.id && other.equippedItemUids.includes(opts.equipUid!),
+        );
+        if (equippedElsewhere) {
+          return { ok: false, error: "Este item já está equipado em outra nave da frota." };
+        }
+        if (inst.equippedItemUids.length >= inst.maxSlots) {
+          return {
+            ok: false,
+            error: `Limite de slots atingido (${inst.equippedItemUids.length}/${inst.maxSlots}). Evolua a nave para abrir novos slots.`,
+          };
+        }
+        inst.equippedItemUids.push(opts.equipUid);
+      }
+    }
+
+    if (opts.stance && VALID_STANCES.has(opts.stance)) {
+      inst.stance = opts.stance;
+    }
+    if (opts.row && VALID_ROWS.has(opts.row)) {
+      inst.row = opts.row;
+    }
+
+    this.schedulePersist();
+    return { ok: true };
+  }
+
+  buyEquipmentOffer(
+    playerId: string,
+    planetId: string,
+    offerIdOrDefId: string,
+    useDarkMatter = false,
+  ): { ok: true; item: OwnedEquipmentItem; message: string } | { ok: false; error: string } {
+    const now = Date.now();
+    this.advanceUniverse(now);
+    const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
+    const planet = this.state.planets[planetId];
+    if (!planet || planet.ownerId !== playerId) return { ok: false, error: "Planeta não encontrado." };
+
+    const offer = player.marketOffers?.find((o) => o.offerId === offerIdOrDefId);
+    const defId = offer ? offer.defId : offerIdOrDefId;
+    const def = EQUIPMENT_DEFS[defId];
+    if (!def) return { ok: false, error: "Equipamento inválido." };
+    if (offer && offer.stock <= 0) return { ok: false, error: "Oferta esgotada." };
+
+    if (useDarkMatter && def.costDarkMatter) {
+      const dmCost = offer
+        ? Math.max(15, Math.round(def.costDarkMatter * (1 - offer.discountPct / 100)))
+        : def.costDarkMatter;
+      if (Math.floor(player.darkMatter ?? 0) < dmCost) {
+        return { ok: false, error: `Matéria Negra insuficiente (necessário ${dmCost} MN).` };
+      }
+      player.darkMatter -= dmCost;
+    } else {
+      const price = offer ? applyDiscountToCost(def.cost, offer.discountPct) : def.cost;
+      if (
+        planet.resources.metal < price.metal ||
+        planet.resources.crystal < price.crystal ||
+        planet.resources.deuterium < price.deuterium
+      ) {
+        return { ok: false, error: "Recursos insuficientes para comprar este módulo." };
+      }
+      planet.resources.metal -= price.metal;
+      planet.resources.crystal -= price.crystal;
+      planet.resources.deuterium -= price.deuterium;
+    }
+
+    if (offer) offer.stock -= 1;
+    const item = createEquipmentItem(def.id, "market", now);
+    player.equipmentInventory!.push(item);
+    this.schedulePersist();
+    return {
+      ok: true,
+      item,
+      message: `${def.name} (${getEquipmentRarityLabel(def.rarity)}) adquirido para seu arsenal!`,
+    };
+  }
+
+  sellEquipmentItem(
+    playerId: string,
+    planetId: string,
+    itemUid: string,
+  ): { ok: true; refund: ResourceBundle; message: string } | { ok: false; error: string } {
+    const now = Date.now();
+    this.advanceUniverse(now);
+    const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
+    const planet = this.state.planets[planetId] ?? this.state.planets[player.planetIds[0] ?? ""];
+    if (!planet || planet.ownerId !== playerId) return { ok: false, error: "Planeta inválido." };
+
+    const inv = player.equipmentInventory ?? [];
+    const idx = inv.findIndex((i) => i.uid === itemUid);
+    if (idx === -1) return { ok: false, error: "Item não encontrado no inventário." };
+    const item = inv[idx];
+
+    const hostShip = player.fleetRoster?.find((s) => s.equippedItemUids.includes(itemUid));
+    if (hostShip) {
+      if (hostShip.inFlightFleetId) {
+        return { ok: false, error: "Item está equipado em uma nave em missão." };
+      }
+      hostShip.equippedItemUids = hostShip.equippedItemUids.filter((u) => u !== itemUid);
+    }
+
+    const def = EQUIPMENT_DEFS[item.defId];
+    const refund = def ? { ...def.sellValue } : { metal: 300, crystal: 150, deuterium: 50 };
+    planet.resources.metal += refund.metal;
+    planet.resources.crystal += refund.crystal;
+    planet.resources.deuterium += refund.deuterium;
+    inv.splice(idx, 1);
+    this.schedulePersist();
+    return {
+      ok: true,
+      refund,
+      message: `${def?.shortName ?? "Módulo"} vendido (+${refund.metal} M, +${refund.crystal} C).`,
+    };
+  }
+
+  refreshEquipmentMarket(
+    playerId: string,
+  ): { ok: true; message: string } | { ok: false; error: string } {
+    const now = Date.now();
+    const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
+    const costDm = 15;
+    if (Math.floor(player.darkMatter ?? 0) < costDm) {
+      return { ok: false, error: `Matéria Negra insuficiente (${costDm} MN).` };
+    }
+    player.darkMatter -= costDm;
+    player.marketOffers = generateMarketOffers();
+    player.marketRefreshAt = now + MARKET_REFRESH_INTERVAL_MS;
+    this.schedulePersist();
+    return { ok: true, message: "Vitrine do Mercado Tático atualizada com novos módulos!" };
+  }
+
   dispatchFleet(
     playerId: string,
     originPlanetId: string,
@@ -2739,10 +3132,16 @@ export class OgameUniverseStore {
     ships: Partial<Record<ShipId, number>>,
     cargo: Partial<ResourceBundle>,
     speedPct = 100,
+    tacticalOpts?: {
+      shipInstanceIds?: string[];
+      tacticalMode?: "auto" | "semi_auto";
+      priorityTarget?: ShipClass | "weakest" | "strongest" | "balanced";
+    },
   ): { ok: true; fleet: FleetMission } | { ok: false; error: string } {
     const now = Date.now();
     this.advanceUniverse(now);
     const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
     const origin = this.state.planets[originPlanetId];
     if (!origin || origin.ownerId !== playerId) return { ok: false, error: "Planeta de origem inválido." };
 
@@ -2753,14 +3152,50 @@ export class OgameUniverseStore {
     }
 
     const cleanShips: Partial<Record<ShipId, number>> = {};
+    const selectedInstances: OwnedShipInstance[] = [];
     let totalShips = 0;
-    for (const sId of SHIP_ORDER) {
-      const cnt = Math.max(0, Math.trunc(Number(ships[sId] ?? 0)));
-      if (cnt > 0) {
-        if (sId === "solar_satellite") return { ok: false, error: "Satélites Solares não viajam entre planetas." };
-        if ((origin.ships[sId] ?? 0) < cnt) return { ok: false, error: `Naves insuficientes: ${SHIP_DEFS[sId].name}.` };
-        cleanShips[sId] = cnt;
-        totalShips += cnt;
+
+    if (tacticalOpts?.shipInstanceIds && tacticalOpts.shipInstanceIds.length > 0) {
+      const seen = new Set<string>();
+      for (const id of tacticalOpts.shipInstanceIds) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const inst = player.fleetRoster?.find((s) => s.id === id);
+        if (!inst) return { ok: false, error: "Uma das naves selecionadas não existe mais." };
+        if (inst.inFlightFleetId) return { ok: false, error: `${SHIP_DEFS[inst.shipId].shortName} #${inst.serial} já está em voo.` };
+        if (inst.planetId !== origin.id) return { ok: false, error: `${SHIP_DEFS[inst.shipId].shortName} #${inst.serial} está estacionada em outro planeta.` };
+        selectedInstances.push(inst);
+        cleanShips[inst.shipId] = (cleanShips[inst.shipId] ?? 0) + 1;
+        totalShips += 1;
+      }
+      // Allow utility ships alongside selected combat instances
+      for (const sId of SHIP_ORDER) {
+        if (isCombatFleetShip(sId)) continue;
+        const cnt = Math.max(0, Math.trunc(Number(ships[sId] ?? 0)));
+        if (cnt > 0) {
+          if (sId === "solar_satellite") return { ok: false, error: "Satélites Solares não viajam entre planetas." };
+          if ((origin.ships[sId] ?? 0) < cnt) return { ok: false, error: `Naves insuficientes: ${SHIP_DEFS[sId].name}.` };
+          cleanShips[sId] = cnt;
+          totalShips += cnt;
+        }
+      }
+    } else {
+      for (const sId of SHIP_ORDER) {
+        const cnt = Math.max(0, Math.trunc(Number(ships[sId] ?? 0)));
+        if (cnt > 0) {
+          if (sId === "solar_satellite") return { ok: false, error: "Satélites Solares não viajam entre planetas." };
+          if ((origin.ships[sId] ?? 0) < cnt) return { ok: false, error: `Naves insuficientes: ${SHIP_DEFS[sId].name}.` };
+          cleanShips[sId] = cnt;
+          totalShips += cnt;
+          if (isCombatFleetShip(sId) && player.fleetRoster) {
+            const availInst = player.fleetRoster.filter(
+              (inst) => inst.shipId === sId && inst.planetId === origin.id && !inst.inFlightFleetId,
+            );
+            for (let i = 0; i < Math.min(cnt, availInst.length); i++) {
+              selectedInstances.push(availInst[i]);
+            }
+          }
+        }
       }
     }
     if (totalShips <= 0) return { ok: false, error: "Selecione ao menos uma nave." };
@@ -2814,14 +3249,30 @@ export class OgameUniverseStore {
       this.state.universeSpeed,
     );
 
+    // Add cargo bonuses from equipped ship instances
+    const hyperBonus = 1 + 0.05 * (player.techs.hyperspace_tech ?? 0);
+    let extraCargo = 0;
+    for (const inst of selectedInstances) {
+      const baseCargo = SHIP_DEFS[inst.shipId].cargo * hyperBonus;
+      const upgradedCargo = computeShipInstanceStats(
+        inst.shipId,
+        inst.level,
+        inst.equippedItemUids,
+        player.equipmentInventory ?? [],
+        player.techs,
+      ).cargo;
+      extraCargo += Math.max(0, upgradedCargo - baseCargo);
+    }
+    const effectiveCargoCap = Math.floor(metrics.cargoCap + extraCargo);
+
     const cargoClean: ResourceBundle = {
       metal: Math.max(0, Math.floor(Number(cargo.metal ?? 0))),
       crystal: Math.max(0, Math.floor(Number(cargo.crystal ?? 0))),
       deuterium: Math.max(0, Math.floor(Number(cargo.deuterium ?? 0))),
     };
     const cargoSum = cargoClean.metal + cargoClean.crystal + cargoClean.deuterium;
-    if (cargoSum > metrics.cargoCap) {
-      return { ok: false, error: `Carga excede a capacidade da frota (${metrics.cargoCap}).` };
+    if (cargoSum > effectiveCargoCap) {
+      return { ok: false, error: `Carga excede a capacidade da frota (${effectiveCargoCap}).` };
     }
 
     if (
@@ -2839,8 +3290,13 @@ export class OgameUniverseStore {
     origin.resources.crystal -= cargoClean.crystal;
     origin.resources.deuterium -= cargoClean.deuterium + metrics.fuel;
 
+    const fleetId = `flt_${nodeCrypto.randomBytes(5).toString("hex")}`;
+    for (const inst of selectedInstances) {
+      inst.inFlightFleetId = fleetId;
+    }
+
     const fleet: FleetMission = {
-      id: `flt_${nodeCrypto.randomBytes(5).toString("hex")}`,
+      id: fleetId,
       ownerId: playerId,
       ownerName: player.commanderName,
       mission,
@@ -2851,6 +3307,11 @@ export class OgameUniverseStore {
       targetPlanetId: targetPlanet?.id ?? null,
       targetName: targetPlanet?.name ?? (mission === "expedition" ? "Espaço Profundo" : `Posição ${formatCoords(cleanTarget)}`),
       ships: cleanShips,
+      ...(selectedInstances.length > 0
+        ? { shipInstanceIds: selectedInstances.map((i) => i.id) }
+        : {}),
+      tacticalMode: tacticalOpts?.tacticalMode ?? "auto",
+      priorityTarget: tacticalOpts?.priorityTarget ?? "balanced",
       cargo: cargoClean,
       fuelUsed: metrics.fuel,
       departedAt: now,
@@ -2903,6 +3364,7 @@ export class OgameUniverseStore {
     const now = Date.now();
     this.advanceUniverse(now);
     const player = this.ensurePlayer(playerId);
+    this.ensureHumanFleetState(player, this.state.planets, now);
     const planet = this.state.planets[planetId];
     if (!planet || planet.ownerId !== playerId) {
       return { ok: false, error: "Planeta não encontrado." };
@@ -2920,6 +3382,15 @@ export class OgameUniverseStore {
     }
     if (itemId === "instant_shipyard" && planet.shipyardQueue.length === 0) {
       return { ok: false, error: "A fila do hangar está vazia neste planeta." };
+    }
+    if (itemId === "squad_fighters") {
+      const used = (player.fleetRoster?.length ?? 0) + this.getQueuedCombatShipsCount(player);
+      if (used + 5 > MAX_FLEET_SHIPS) {
+        return {
+          ok: false,
+          error: `Espaço insuficiente na frota (${used}/${MAX_FLEET_SHIPS}). O esquadrão precisa de 5 vagas.`,
+        };
+      }
     }
 
     if (Math.floor(player.darkMatter ?? 0) < item.costDarkMatter) {
@@ -2955,6 +3426,11 @@ export class OgameUniverseStore {
           if (job.kind === "ship") {
             const sId = job.unitId as ShipId;
             planet.ships[sId] = (planet.ships[sId] ?? 0) + job.quantity;
+            if (isCombatFleetShip(sId)) {
+              for (let i = 0; i < job.quantity; i++) {
+                this.spawnCombatShipInstance(player, planet.id, sId, now);
+              }
+            }
           } else {
             const dId = job.unitId as DefenseId;
             planet.defenses[dId] = (planet.defenses[dId] ?? 0) + job.quantity;
@@ -2982,8 +3458,11 @@ export class OgameUniverseStore {
       }
       case "squad_fighters": {
         planet.ships.light_fighter = (planet.ships.light_fighter ?? 0) + 5;
+        for (let i = 0; i < 5; i++) {
+          this.spawnCombatShipInstance(player, planet.id, "light_fighter", now);
+        }
         this.recalculatePlayerPoints(player);
-        message = `+5 Caças Ligeiros posicionados em órbita de ${planet.name}!`;
+        message = `+5 Caças Ligeiros comissionados em ${planet.name}!`;
         break;
       }
       case "terraform_fields": {

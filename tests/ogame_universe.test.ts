@@ -601,3 +601,50 @@ test("NPC combat learning is applied when an NPC raid resolves", () => {
     cleanup();
   }
 });
+
+test("galaxy view snapshot reflects approaching friendly and enemy fleets for destination markers", () => {
+  const { store, cleanup } = makeStore();
+  try {
+    const { player: attacker, planet: originPlanet } = homePlanet(store, "p_attacker");
+    const { player: defender, planet: targetPlanet } = homePlanet(store, "p_defender");
+    originPlanet.ships.light_fighter = 20;
+
+    const dispatchRes = store.dispatchFleet(
+      attacker.id,
+      originPlanet.id,
+      targetPlanet.coords,
+      "attack",
+      { light_fighter: 10 },
+      {},
+      100,
+    );
+    assert.equal(dispatchRes.ok, true);
+
+    const defSnapshot = store.getSnapshot(
+      defender.id,
+      targetPlanet.coords.system,
+      targetPlanet.coords.galaxy,
+    );
+
+    assert.ok(defSnapshot.incomingFleets.length >= 1);
+    const inc = defSnapshot.incomingFleets.find(
+      (f) =>
+        f.targetCoords.galaxy === targetPlanet.coords.galaxy &&
+        f.targetCoords.system === targetPlanet.coords.system &&
+        f.targetCoords.position === targetPlanet.coords.position,
+    );
+    assert.ok(inc, "Incoming attack fleet should target the defender's slot coordinates");
+    assert.equal(inc.mission, "attack");
+
+    const gf = defSnapshot.galaxyFleets.find(
+      (f) =>
+        f.targetCoords.galaxy === targetPlanet.coords.galaxy &&
+        f.targetCoords.system === targetPlanet.coords.system &&
+        f.targetCoords.position === targetPlanet.coords.position,
+    );
+    assert.ok(gf, "Galaxy fleet should target the active system destination");
+  } finally {
+    cleanup();
+  }
+});
+

@@ -7,6 +7,7 @@ import type {
   VoxelOp,
   VoxelPart,
 } from "../types";
+import { SHIP_DEFS } from "./ships_catalog_100";
 
 export function buildCommandNexusBlueprint(): VoxelBlueprint {
   return {
@@ -707,6 +708,121 @@ export function buildShipBlueprint(shipId: ShipId): VoxelBlueprint {
           },
         ],
       };
+
+    default: {
+      const def = SHIP_DEFS[shipId];
+      const p = def?.visual.primaryColor ?? hull;
+      const s = def?.visual.secondaryColor ?? steel;
+      const g = def?.visual.glowColor ?? glow;
+      const sil = def?.visual.silhouette ?? "wing";
+      const tier = def?.tier ?? 2;
+      const scaleClass: VoxelBlueprint["scaleClass"] =
+        tier >= 4 ? "large" : tier >= 2 ? "medium" : "small";
+      const ops: VoxelOp[] = [];
+      const parts: VoxelPart[] = [];
+
+      if (sil === "dart") {
+        ops.push(
+          { op: "box", x0: -1, y0: 1, z0: -6, x1: 1, y1: 3, z1: 8, color: p },
+          { op: "box", x0: -5, y0: 1, z0: -4, x1: 5, y1: 2, z1: 0, color: s },
+          { op: "box", x0: -1, y0: 3, z0: 1, x1: 1, y1: 4, z1: 5, color: g, emit: 1.3 },
+          { op: "box", x0: -1, y0: 1, z0: -7, x1: 1, y1: 3, z1: -6, color: g, emit: 1.5 },
+        );
+      } else if (sil === "wing") {
+        ops.push(
+          { op: "box", x0: -2, y0: 1, z0: -6, x1: 2, y1: 4, z1: 7, color: p },
+          { op: "box", x0: -7, y0: 2, z0: -4, x1: 7, y1: 3, z1: 2, color: s },
+          { op: "box", x0: 5, y0: 1, z0: 0, x1: 7, y1: 3, z1: 5, color: g, emit: 1.0, mirrorX: true },
+          { op: "box", x0: 1, y0: 2, z0: -7, x1: 2, y1: 3, z1: -6, color: g, emit: 1.5, mirrorX: true },
+        );
+      } else if (sil === "twin") {
+        ops.push(
+          { op: "box", x0: -5, y0: 1, z0: -8, x1: -2, y1: 4, z1: 8, color: p, mirrorX: true },
+          { op: "box", x0: -2, y0: 2, z0: -4, x1: 2, y1: 4, z1: 4, color: s },
+          { op: "box", x0: 3, y0: 2, z0: -9, x1: 4, y1: 3, z1: -8, color: g, emit: 1.5, mirrorX: true },
+          { op: "box", x0: -1, y0: 3, z0: 3, x1: 1, y1: 5, z1: 6, color: g, emit: 1.2 },
+        );
+      } else if (sil === "lance") {
+        ops.push(
+          { op: "box", x0: -2, y0: 1, z0: -11, x1: 2, y1: 4, z1: 12, color: p },
+          { op: "box", x0: -6, y0: 2, z0: -7, x1: 6, y1: 3, z1: 1, color: s },
+          { op: "box", x0: -1, y0: 4, z0: -4, x1: 1, y1: 6, z1: 3, color: s },
+          { op: "box", x0: -1, y0: 2, z0: 12, x1: 1, y1: 3, z1: 14, color: g, emit: 1.5 },
+          { op: "box", x0: 2, y0: 1, z0: -12, x1: 4, y1: 3, z1: -11, color: g, emit: 1.6, mirrorX: true },
+        );
+      } else if (sil === "carrier") {
+        ops.push(
+          { op: "box", x0: -6, y0: 1, z0: -11, x1: 6, y1: 5, z1: 10, color: p },
+          { op: "box", x0: -4, y0: 5, z0: -8, x1: 4, y1: 6, z1: 8, color: s },
+          { op: "box", x0: -7, y0: 2, z0: -6, x1: -6, y1: 4, z1: 6, color: g, emit: 1.1, mirrorX: true },
+          { op: "box", x0: 3, y0: 2, z0: -12, x1: 5, y1: 4, z1: -11, color: g, emit: 1.5, mirrorX: true },
+        );
+        parts.push({
+          name: "carrier-beacon",
+          kind: "spinY",
+          speed: 0.9,
+          pivot: [0, 6, 0],
+          ops: [{ op: "box", x0: -2, y0: 0, z0: -1, x1: 2, y1: 1, z1: 1, color: g, emit: 1.4 }],
+        });
+      } else if (sil === "sphere") {
+        ops.push(
+          { op: "sphere", cx: 0, cy: 7, cz: 0, rx: 6, ry: 6, rz: 6, color: p },
+          { op: "cylinder", axis: "y", cx: 0, y0: 6, y1: 8, cz: 0, radius: 6.4, color: s },
+          { op: "box", x0: -1, y0: 6, z0: 5, x1: 1, y1: 8, z1: 7, color: g, emit: 1.5 },
+        );
+        parts.push({
+          name: "sphere-halo",
+          kind: "spinY",
+          speed: 0.7,
+          pivot: [0, 7, 0],
+          ops: [{ op: "ring", axis: "y", cx: 0, y0: 0, y1: 1, cz: 0, outerR: 8.2, innerR: 7.0, color: g, emit: 1.2 }],
+        });
+      } else if (sil === "ring") {
+        ops.push(
+          { op: "cylinder", axis: "z", cx: 0, cy: 4, z0: -8, z1: 8, radius: 2.2, color: p },
+          { op: "box", x0: -2, y0: 3, z0: -9, x1: 2, y1: 5, z1: -8, color: g, emit: 1.4 },
+        );
+        parts.push({
+          name: "ship-ring",
+          kind: "spinZ",
+          speed: 1.1,
+          pivot: [0, 4, 0],
+          ops: [{ op: "ring", axis: "z", cx: 0, cy: 0, z0: -1, z1: 1, outerR: 5.4, innerR: 4.1, color: s }],
+        });
+      } else if (sil === "siege") {
+        ops.push(
+          { op: "box", x0: -4, y0: 1, z0: -13, x1: 4, y1: 6, z1: 9, color: p },
+          { op: "box", x0: -6, y0: 2, z0: -9, x1: 6, y1: 4, z1: 2, color: s },
+          { op: "cylinder", axis: "z", cx: 0, cy: 4, z0: 7, z1: 15, radius: 1.3, color: g, emit: 1.5 },
+          { op: "box", x0: 2, y0: 2, z0: -14, x1: 4, y1: 5, z1: -13, color: g, emit: 1.5, mirrorX: true },
+        );
+      } else if (sil === "pod") {
+        ops.push(
+          { op: "sphere", cx: 0, cy: 4, cz: 0, rx: 3, ry: 3, rz: 4, color: p },
+          { op: "box", x0: -5, y0: 3, z0: -2, x1: 5, y1: 4, z1: 2, color: s },
+          { op: "box", x0: -1, y0: 4, z0: 4, x1: 1, y1: 5, z1: 5, color: g, emit: 1.4 },
+        );
+      } else {
+        // heavy
+        ops.push(
+          { op: "box", x0: -4, y0: 1, z0: -12, x1: 4, y1: 6, z1: 12, color: p },
+          { op: "box", x0: -7, y0: 2, z0: -9, x1: 7, y1: 4, z1: 3, color: s },
+          { op: "box", x0: -2, y0: 6, z0: -4, x1: 2, y1: 8, z1: 2, color: s },
+          { op: "box", x0: 2, y0: 2, z0: -13, x1: 4, y1: 5, z1: -12, color: g, emit: 1.6, mirrorX: true },
+        );
+      }
+
+      return {
+        version: 1,
+        name: def?.name ?? shipId,
+        description: def?.description ?? "Nave espacial tática.",
+        category: "aircraft",
+        scaleClass,
+        palette: {},
+        ops,
+        parts,
+      };
+    }
   }
 }
 

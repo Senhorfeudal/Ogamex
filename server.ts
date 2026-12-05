@@ -21,8 +21,11 @@ import type {
   DarkMarketItemId,
   DefenseId,
   FleetMissionKind,
+  FormationRow,
   ResourceBundle,
+  ShipClass,
   ShipId,
+  TacticalStance,
   TechId,
 } from "./src/types";
 
@@ -478,7 +481,17 @@ export async function startServer(customPort?: number) {
           body.cargo && typeof body.cargo === "object" && !Array.isArray(body.cargo)
             ? (body.cargo as Partial<ResourceBundle>)
             : {};
-        const speedPct = Number(body.speedPct);
+        const speedPct = Number(parsed.data ? body.speedPct : 100);
+        const shipInstanceIds = Array.isArray(body.shipInstanceIds)
+          ? (body.shipInstanceIds as unknown[])
+              .map((v) => sanitizePlainText(v, 48, true))
+              .filter(Boolean)
+          : undefined;
+        const tacticalMode = body.tacticalMode === "semi_auto" ? "semi_auto" : "auto";
+        const rawPriority = sanitizePlainText(body.priorityTarget, 24, true);
+        const priorityTarget = rawPriority
+          ? (rawPriority as ShipClass | "weakest" | "strongest" | "balanced")
+          : "balanced";
 
         const res = universeStore.dispatchFleet(
           id.cookieId,
@@ -488,6 +501,11 @@ export async function startServer(customPort?: number) {
           ships,
           cargo,
           Number.isFinite(speedPct) ? speedPct : 100,
+          {
+            shipInstanceIds,
+            tacticalMode,
+            priorityTarget,
+          },
         );
         if (!res.ok) {
           return jsonResponse(request, { ok: false, error: res.error }, 400);
@@ -571,6 +589,167 @@ export async function startServer(customPort?: number) {
         const planetId = sanitizePlainText(parsed.data.planetId, 64, true);
         const itemId = sanitizePlainText(parsed.data.itemId, 48, true) as DarkMarketItemId;
         const res = universeStore.buyDarkMarketItem(id.cookieId, planetId, itemId);
+        if (!res.ok) {
+          return jsonResponse(request, { ok: false, error: res.error }, 400);
+        }
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
+        return jsonResponse(
+          request,
+          { ok: true, message: res.message, ...snapshot, visitorToken: id.visitorToken },
+          200,
+          id.setCookieHeader ? { "Set-Cookie": id.setCookieHeader } : undefined,
+        );
+      }
+
+      if (reqUrl.pathname === "/api/ogame/ship/upgrade") {
+        if (request.method !== "POST") {
+          return jsonResponse(request, { ok: false, error: "Method not allowed." }, 405);
+        }
+        const csrfErr = verifyMutationSecurity(request);
+        if (csrfErr) {
+          return jsonResponse(request, { ok: false, error: csrfErr }, 403);
+        }
+        const id = await resolveVisitorIdentity(request, env);
+        const parsed = await readBoundedJsonBody(request, 4_096);
+        if (!parsed.ok) {
+          return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status);
+        }
+        const planetId = sanitizePlainText(parsed.data.planetId, 64, true);
+        const instanceId = sanitizePlainText(parsed.data.instanceId, 64, true);
+        const res = universeStore.upgradeShipInstance(id.cookieId, planetId, instanceId);
+        if (!res.ok) {
+          return jsonResponse(request, { ok: false, error: res.error }, 400);
+        }
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
+        return jsonResponse(
+          request,
+          { ok: true, message: res.message, ...snapshot, visitorToken: id.visitorToken },
+          200,
+          id.setCookieHeader ? { "Set-Cookie": id.setCookieHeader } : undefined,
+        );
+      }
+
+      if (reqUrl.pathname === "/api/ogame/ship/sell") {
+        if (request.method !== "POST") {
+          return jsonResponse(request, { ok: false, error: "Method not allowed." }, 405);
+        }
+        const csrfErr = verifyMutationSecurity(request);
+        if (csrfErr) {
+          return jsonResponse(request, { ok: false, error: csrfErr }, 403);
+        }
+        const id = await resolveVisitorIdentity(request, env);
+        const parsed = await readBoundedJsonBody(request, 4_096);
+        if (!parsed.ok) {
+          return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status);
+        }
+        const instanceId = sanitizePlainText(parsed.data.instanceId, 64, true);
+        const res = universeStore.sellShipInstance(id.cookieId, instanceId);
+        if (!res.ok) {
+          return jsonResponse(request, { ok: false, error: res.error }, 400);
+        }
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
+        return jsonResponse(
+          request,
+          { ok: true, message: res.message, ...snapshot, visitorToken: id.visitorToken },
+          200,
+          id.setCookieHeader ? { "Set-Cookie": id.setCookieHeader } : undefined,
+        );
+      }
+
+      if (reqUrl.pathname === "/api/ogame/ship/configure") {
+        if (request.method !== "POST") {
+          return jsonResponse(request, { ok: false, error: "Method not allowed." }, 405);
+        }
+        const csrfErr = verifyMutationSecurity(request);
+        if (csrfErr) {
+          return jsonResponse(request, { ok: false, error: csrfErr }, 403);
+        }
+        const id = await resolveVisitorIdentity(request, env);
+        const parsed = await readBoundedJsonBody(request, 4_096);
+        if (!parsed.ok) {
+          return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status);
+        }
+        const instanceId = sanitizePlainText(parsed.data.instanceId, 64, true);
+        const equipUid = parsed.data.equipUid
+          ? sanitizePlainText(parsed.data.equipUid, 64, true)
+          : undefined;
+        const unequipUid = parsed.data.unequipUid
+          ? sanitizePlainText(parsed.data.unequipUid, 64, true)
+          : undefined;
+        const stance = parsed.data.stance
+          ? (sanitizePlainText(parsed.data.stance, 32, true) as TacticalStance)
+          : undefined;
+        const row = parsed.data.row
+          ? (sanitizePlainText(parsed.data.row, 16, true) as FormationRow)
+          : undefined;
+
+        const res = universeStore.configureShipInstance(id.cookieId, instanceId, {
+          equipUid,
+          unequipUid,
+          stance,
+          row,
+        });
+        if (!res.ok) {
+          return jsonResponse(request, { ok: false, error: res.error }, 400);
+        }
+        const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
+        return jsonResponse(
+          request,
+          { ok: true, ...snapshot, visitorToken: id.visitorToken },
+          200,
+          id.setCookieHeader ? { "Set-Cookie": id.setCookieHeader } : undefined,
+        );
+      }
+
+      if (reqUrl.pathname === "/api/ogame/market/equipment") {
+        if (request.method !== "POST") {
+          return jsonResponse(request, { ok: false, error: "Method not allowed." }, 405);
+        }
+        const csrfErr = verifyMutationSecurity(request);
+        if (csrfErr) {
+          return jsonResponse(request, { ok: false, error: csrfErr }, 403);
+        }
+        const id = await resolveVisitorIdentity(request, env);
+        const parsed = await readBoundedJsonBody(request, 8_192);
+        if (!parsed.ok) {
+          return jsonResponse(request, { ok: false, error: parsed.error }, parsed.status);
+        }
+        const action = sanitizePlainText(parsed.data.action, 24, true);
+        const planetId = sanitizePlainText(parsed.data.planetId, 64, true);
+
+        if (action === "refresh") {
+          const res = universeStore.refreshEquipmentMarket(id.cookieId);
+          if (!res.ok) return jsonResponse(request, { ok: false, error: res.error }, 400);
+          const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
+          return jsonResponse(
+            request,
+            { ok: true, message: res.message, ...snapshot, visitorToken: id.visitorToken },
+            200,
+            id.setCookieHeader ? { "Set-Cookie": id.setCookieHeader } : undefined,
+          );
+        }
+
+        if (action === "sell") {
+          const itemUid = sanitizePlainText(parsed.data.itemUid, 64, true);
+          const res = universeStore.sellEquipmentItem(id.cookieId, planetId, itemUid);
+          if (!res.ok) return jsonResponse(request, { ok: false, error: res.error }, 400);
+          const snapshot = snapshotForRequest(universeStore, id.cookieId, parsed.data);
+          return jsonResponse(
+            request,
+            { ok: true, message: res.message, ...snapshot, visitorToken: id.visitorToken },
+            200,
+            id.setCookieHeader ? { "Set-Cookie": id.setCookieHeader } : undefined,
+          );
+        }
+
+        const offerIdOrDefId = sanitizePlainText(parsed.data.offerIdOrDefId, 64, true);
+        const useDarkMatter = Boolean(parsed.data.useDarkMatter);
+        const res = universeStore.buyEquipmentOffer(
+          id.cookieId,
+          planetId,
+          offerIdOrDefId,
+          useDarkMatter,
+        );
         if (!res.ok) {
           return jsonResponse(request, { ok: false, error: res.error }, 400);
         }

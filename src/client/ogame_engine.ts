@@ -22,10 +22,13 @@ import {
   SHIP_DEFS,
   SHIP_ORDER,
 } from "../shared/ogame_catalog";
+import { getOrbitalArenaGeometry } from "../shared/orbital_arena";
 import type {
   BuildingId,
   Coordinates,
+  DefenseId,
   FleetMission,
+  FleetMissionKind,
   GalaxySlotView,
   OgameClientSnapshot,
   PlanetBiome,
@@ -60,9 +63,18 @@ export interface HoverTargetInfo {
   subtitle: string;
 }
 
+export interface GalaxyPlanetOverlayTarget {
+  position: number;
+  screenX: number;
+  screenY: number;
+  visible: boolean;
+  reason: "selected" | "proximity";
+}
+
 export interface EngineCallbacks {
   onSelectBuilding: (buildingId: BuildingId) => void;
-  onSelectGalaxySlot: (position: number) => void;
+  onSelectGalaxySlot: (position: number | null) => void;
+  onGalaxyPlanetOverlayChange?: (target: GalaxyPlanetOverlayTarget | null) => void;
   onHoverChange: (info: HoverTargetInfo | null, clientX: number, clientY: number) => void;
   onCameraModeChange: (mode: CameraMode) => void;
 }
@@ -92,7 +104,7 @@ const GLOBE_VOX_R = 24;
 const GLOBE_VOX_SCALE = 0.56;
 const BASE_GLOBE_RADIUS = GLOBE_VOX_R * GLOBE_VOX_SCALE;
 
-const PLANET_ZOOM_STORAGE_KEY = "ogamex_planet_zoom_v1";
+const PLANET_ZOOM_STORAGE_KEY = "ogamex_planet_zoom_v2";
 const DEFAULT_PLANET_DIR = new THREE.Vector3(19, 17, 36).normalize();
 
 const BUILDING_SPHERICAL_SLOTS: Record<BuildingId, { lat: number; lon: number; yaw: number }> = {
@@ -173,6 +185,17 @@ function disposeGroupTree(root: THREE.Object3D): void {
         mat.dispose();
       }
     }
+    const sprite = obj as THREE.Sprite;
+    if (sprite.isSprite) {
+      if (sprite.material) {
+        if (sprite.material.map) sprite.material.map.dispose();
+        if (sprite.material.userData?.ownMaterial) sprite.material.dispose();
+      }
+    }
+    const light = obj as THREE.PointLight;
+    if (light.isLight && typeof (light as unknown as { dispose?: () => void }).dispose === "function") {
+      (light as unknown as { dispose: () => void }).dispose();
+    }
   });
 }
 
@@ -196,6 +219,250 @@ const BIOME_SURFACE: Record<
   crystal: { top: "#4c1d95", mid: "#3b0764", cliff: "#1e1b4b", road: "#312e81", pad: "#17153b", accent: "#c084fc", glow: 0.45 },
 };
 
+export interface ApproachingSlotFleetSummary {
+  position: number;
+  hasOwn: boolean;
+  hasEnemy: boolean;
+  ownCount: number;
+  enemyCount: number;
+  ownMissions: Set<FleetMissionKind>;
+  enemyMissions: Set<FleetMissionKind>;
+  nearestArrivalMs: number | null;
+  sampleEnemyName?: string;
+  sampleOwnMission?: FleetMissionKind;
+}
+
+function createApproachingFleetBadgeTexture(
+  kind: "own" | "enemy" | "both",
+  summary: ApproachingSlotFleetSummary,
+): THREE.CanvasTexture {
+  if (typeof document === "undefined") {
+    return new THREE.CanvasTexture({} as unknown as HTMLCanvasElement);
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  ctx.clearRect(0, 0, 256, 256);
+
+  const isEnemy = kind === "enemy";
+  const isBoth = kind === "both";
+  const primaryColor = isBoth ? "#f59e0b" : isEnemy ? "#ef4444" : "#10b981";
+  const glowColor = isBoth
+    ? "rgba(245, 158, 11, 0.75)"
+    : isEnemy
+      ? "rgba(239, 68, 68, 0.8)"
+      : "rgba(16, 185, 129, 0.8)";
+
+  const bgGrad = ctx.createLinearGradient(0, 16, 0, 230);
+  if (isBoth) {
+    bgGrad.addColorStop(0, "rgba(40, 25, 10, 0.94)");
+    bgGrad.addColorStop(1, "rgba(15, 23, 42, 0.98)");
+  } else if (isEnemy) {
+    bgGrad.addColorStop(0, "rgba(48, 12, 18, 0.94)");
+    bgGrad.addColorStop(1, "rgba(15, 23, 42, 0.98)");
+  } else {
+    bgGrad.addColorStop(0, "rgba(6, 42, 33, 0.94)");
+    bgGrad.addColorStop(1, "rgba(15, 23, 42, 0.98)");
+  }
+
+  // Draw hexagonal tactical shield crest
+  ctx.save();
+  ctx.shadowColor = glowColor;
+  ctx.shadowBlur = 18;
+
+  ctx.beginPath();
+  ctx.moveTo(128, 14);  // top point
+  ctx.lineTo(236, 60);  // top right
+  ctx.lineTo(236, 175); // bottom right
+  ctx.lineTo(128, 236); // bottom apex pointer
+  ctx.lineTo(20, 175);  // bottom left
+  ctx.lineTo(20, 60);   // top left
+  ctx.closePath();
+
+  ctx.fillStyle = bgGrad;
+  ctx.fill();
+
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = primaryColor;
+  ctx.stroke();
+  ctx.restore();
+
+  // Inner border highlight
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(128, 24);
+  ctx.lineTo(224, 66);
+  ctx.lineTo(224, 168);
+  ctx.lineTo(128, 222);
+  ctx.lineTo(32, 168);
+  ctx.lineTo(32, 66);
+  ctx.closePath();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = isBoth
+    ? "rgba(251, 191, 36, 0.55)"
+    : isEnemy
+      ? "rgba(252, 165, 165, 0.5)"
+      : "rgba(110, 231, 183, 0.5)";
+  ctx.stroke();
+  ctx.restore();
+
+  // Draw header icon & typography
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  if (isBoth) {
+    // Combat swords & target reticle
+    ctx.save();
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(128, 86, 26, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Crossed attack lines
+    ctx.beginPath();
+    ctx.moveTo(108, 66);
+    ctx.lineTo(148, 106);
+    ctx.moveTo(148, 66);
+    ctx.lineTo(108, 106);
+    ctx.stroke();
+
+    ctx.fillStyle = "#ef4444";
+    ctx.beginPath();
+    ctx.arc(128, 86, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.font = "bold 16px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#fef08a";
+    ctx.fillText("⚔️ COMBATE", 128, 44);
+
+    // Pill badge for fleet counts
+    ctx.fillStyle = "rgba(120, 53, 15, 0.9)";
+    ctx.fillRect(38, 128, 180, 32);
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(38, 128, 180, 32);
+
+    ctx.font = "bold 13px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(`${summary.enemyCount} INIM | ${summary.ownCount} PROPR`, 128, 144);
+
+    ctx.font = "bold 12px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#fcd34d";
+    ctx.fillText("DESTINO ALVO", 128, 182);
+
+  } else if (isEnemy) {
+    // Enemy target reticle and downward strike chevron
+    ctx.save();
+    ctx.strokeStyle = "#ef4444";
+    ctx.lineWidth = 3.5;
+
+    // Crosshairs circle
+    ctx.beginPath();
+    ctx.arc(128, 88, 25, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Crosshair ticks
+    ctx.beginPath();
+    ctx.moveTo(128, 57);
+    ctx.lineTo(128, 67);
+    ctx.moveTo(128, 109);
+    ctx.lineTo(128, 119);
+    ctx.moveTo(97, 88);
+    ctx.lineTo(107, 88);
+    ctx.moveTo(149, 88);
+    ctx.lineTo(159, 88);
+    ctx.stroke();
+
+    // Downward threat chevron
+    ctx.fillStyle = "#f43f5e";
+    ctx.beginPath();
+    ctx.moveTo(128, 104);
+    ctx.lineTo(116, 78);
+    ctx.lineTo(140, 78);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    ctx.font = "bold 16px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#fca5a5";
+    ctx.fillText("⚠️ INIMIGO", 128, 44);
+
+    // Pill badge for enemy count
+    ctx.fillStyle = "rgba(159, 18, 57, 0.9)";
+    ctx.fillRect(42, 128, 172, 32);
+    ctx.strokeStyle = "#ef4444";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(42, 128, 172, 32);
+
+    ctx.font = "bold 13px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#ffffff";
+    const label = summary.enemyCount === 1 ? "1 FROTA EM ROTA" : `${summary.enemyCount} FROTAS EM ROTA`;
+    ctx.fillText(label, 128, 144);
+
+    ctx.font = "bold 12px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#f87171";
+    ctx.fillText("APROXIMAÇÃO", 128, 182);
+
+  } else {
+    // Friendly fleet delta-wing ship emblem
+    ctx.save();
+    ctx.fillStyle = "#10b981";
+    ctx.strokeStyle = "#34d399";
+    ctx.lineWidth = 2.5;
+
+    // Delta ship shape pointing down towards planet
+    ctx.beginPath();
+    ctx.moveTo(128, 112); // nose pointing down
+    ctx.lineTo(156, 72);  // right wing
+    ctx.lineTo(128, 84);  // center engine indent
+    ctx.lineTo(100, 72);  // left wing
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Radar arcs above ship
+    ctx.strokeStyle = "rgba(52, 211, 153, 0.85)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(128, 86, 32, -Math.PI * 0.75, -Math.PI * 0.25);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.font = "bold 16px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#6ee7b7";
+    ctx.fillText("🚀 DESTINO", 128, 44);
+
+    // Pill badge for own fleet count
+    ctx.fillStyle = "rgba(6, 78, 59, 0.9)";
+    ctx.fillRect(42, 128, 172, 32);
+    ctx.strokeStyle = "#10b981";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(42, 128, 172, 32);
+
+    ctx.font = "bold 13px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#ffffff";
+    const label = summary.ownCount === 1 ? "1 FROTA PRÓPRIA" : `${summary.ownCount} FROTAS PRÓPRIAS`;
+    ctx.fillText(label, 128, 144);
+
+    ctx.font = "bold 12px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#34d399";
+    ctx.fillText("EM CURSO", 128, 182);
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
 export class OgameVoxelEngine {
   private mount: HTMLElement;
   private callbacks: EngineCallbacks;
@@ -215,6 +482,7 @@ export class OgameVoxelEngine {
   private viewMode: ViewMode = "planet";
   private cameraMode: CameraMode = "orbit";
   private dockCollapsed = false;
+  private hudHidden = false;
   private disposed = false;
   private frameId = 0;
   private startMs = performance.now();
@@ -241,10 +509,25 @@ export class OgameVoxelEngine {
   private currentFillRatio = 0.1;
   private buildingAnchors = new Map<BuildingId, THREE.Vector3>();
   private interactiveRoots: THREE.Object3D[] = [];
+  private previewGroup: THREE.Group | null = null;
+  private previewSpin = false;
 
   // Dynamic galaxy elements
   private galaxyFleetGroup = new THREE.Group();
   private galaxyFleets: GalaxyFleetVisual[] = [];
+  private galaxyMarkersGroup = new THREE.Group();
+  private galaxyMarkerAnimations: Array<{
+    group: THREE.Group;
+    ringMesh?: THREE.Mesh;
+    beaconMesh?: THREE.Mesh;
+    sprite?: THREE.Sprite;
+    baseY: number;
+    phase: number;
+    kind: "own" | "enemy" | "both";
+  }> = [];
+  private selectedGalaxyPos: number | null = null;
+  private lastGalaxyCoordKey = "";
+  private lastEmittedOverlayKey = "";
 
   // Camera transition glide & persisted zoom/spin
   private glideTargetPos: THREE.Vector3 | null = null;
@@ -332,11 +615,8 @@ export class OgameVoxelEngine {
     const width = mount.clientWidth || window.innerWidth;
     const height = mount.clientHeight || window.innerHeight;
     this.camera = new THREE.PerspectiveCamera(48, width / Math.max(1, height), 0.25, 420);
-    if (this.savedPlanetZoomDist !== null) {
-      this.camera.position.copy(DEFAULT_PLANET_DIR).multiplyScalar(this.savedPlanetZoomDist);
-    } else {
-      this.camera.position.set(19, 17, 36);
-    }
+    const initialDist = this.savedPlanetZoomDist ?? this.getDefaultPlanetDistance();
+    this.camera.position.copy(DEFAULT_PLANET_DIR).multiplyScalar(initialDist);
     this.updateCameraViewOffset();
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -344,7 +624,7 @@ export class OgameVoxelEngine {
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.08;
     this.controls.minDistance = 14;
-    this.controls.maxDistance = 150;
+    this.controls.maxDistance = 180;
     this.controls.minPolarAngle = 0.08;
     this.controls.maxPolarAngle = Math.PI - 0.08;
     this.lastObservedPlanetDist = this.camera.position.distanceTo(this.controls.target);
@@ -396,6 +676,7 @@ export class OgameVoxelEngine {
     this.scene.add(this.planetRoot);
     this.galaxyRoot.visible = false;
     this.galaxyRoot.add(this.galaxyFleetGroup);
+    this.galaxyRoot.add(this.galaxyMarkersGroup);
     this.scene.add(this.galaxyRoot);
 
     this.initAvatarRig();
@@ -702,6 +983,7 @@ export class OgameVoxelEngine {
     this.patrolShips = [];
     this.buildingAnchors.clear();
     this.interactiveRoots = [];
+    this.clear3DPreview();
     this.planetMoon = null;
     this.shieldDomeMesh = null;
     this.resourceRingMesh = null;
@@ -818,10 +1100,11 @@ export class OgameVoxelEngine {
     // 4. Orbiting Patrol Fleet Ships (circling outside the scaled globe)
     let shipOrbitIdx = 0;
     for (const sId of SHIP_ORDER) {
+      if (shipOrbitIdx >= 22) break;
       const cnt = planet.ships[sId] ?? 0;
       if (cnt <= 0) continue;
-      const visualCount = sId === "deathstar" ? 1 : Math.min(3, Math.ceil(Math.sqrt(cnt)));
-      for (let i = 0; i < visualCount; i++) {
+      const visualCount = sId === "deathstar" ? 1 : Math.min(2, Math.ceil(Math.sqrt(cnt)));
+      for (let i = 0; i < visualCount && shipOrbitIdx < 22; i++) {
         const shipGroup = buildCreationGroup(buildShipBlueprint(sId), { seed: 750 + shipOrbitIdx });
         shipGroup.scale.setScalar(sId === "deathstar" ? 1.05 : 0.66);
         this.planetRoot.add(shipGroup);
@@ -850,6 +1133,7 @@ export class OgameVoxelEngine {
     this.clearGroupChildren(this.galaxyRoot, new Set<THREE.Object3D>([this.starLight]));
     this.galaxyAnimatedGroups = [];
     this.galaxyRoot.add(this.galaxyFleetGroup);
+    this.galaxyRoot.add(this.galaxyMarkersGroup);
     if (this.viewMode === "galaxy") {
       this.interactiveRoots = [];
     }
@@ -864,6 +1148,12 @@ export class OgameVoxelEngine {
 
     const sys = snapshot.activeSystem.system;
     const gal = snapshot.activeSystem.galaxy;
+    const coordKey = `${gal}:${sys}`;
+    if (this.lastGalaxyCoordKey !== coordKey) {
+      this.lastGalaxyCoordKey = coordKey;
+      this.selectedGalaxyPos = null;
+      this.emitGalaxyOverlay(null);
+    }
     // 2. 15 Orbital Slots
     for (const slot of snapshot.activeSystem.slots) {
       const radius = slotOrbitRadius(slot.position);
@@ -956,6 +1246,7 @@ export class OgameVoxelEngine {
     }
 
     this.rebuildGalaxyFleets(snapshot);
+    this.drawGalaxyApproachingFleetMarkers(snapshot);
   }
 
   private rebuildGalaxyFleets(snapshot: OgameClientSnapshot): void {
@@ -970,6 +1261,265 @@ export class OgameVoxelEngine {
       this.galaxyFleetGroup.add(g);
       this.galaxyFleets.push({ fleet: f, group: g });
     }
+  }
+
+  /**
+   * Desenha ícones e marcadores visuais sobre os planetas na visualização de Galáxia
+   * caso haja uma frota própria ou de um inimigo se aproximando daquele destino.
+   */
+  drawGalaxyApproachingFleetMarkers(snapshot?: OgameClientSnapshot): void {
+    const snap = snapshot ?? this.currentSnapshot;
+    this.clearGroupChildren(this.galaxyMarkersGroup);
+    this.galaxyMarkerAnimations = [];
+
+    if (!snap) return;
+
+    const gal = snap.activeSystem.galaxy;
+    const sys = snap.activeSystem.system;
+    const playerId = snap.player.id;
+
+    // Resumo de tráfego por posição no sistema estelar (slots 1..15)
+    const summaries = new Map<number, ApproachingSlotFleetSummary>();
+    for (let p = 1; p <= 15; p++) {
+      summaries.set(p, {
+        position: p,
+        hasOwn: false,
+        hasEnemy: false,
+        ownCount: 0,
+        enemyCount: 0,
+        ownMissions: new Set(),
+        enemyMissions: new Set(),
+        nearestArrivalMs: null,
+      });
+    }
+
+    const processedFleetIds = new Set<string>();
+
+    // 1. Frotas de ataque/espionagem hostis detectadas pelo alerta de entrada
+    for (const inc of snap.incomingFleets ?? []) {
+      if (
+        inc.targetCoords.galaxy === gal &&
+        inc.targetCoords.system === sys &&
+        inc.targetCoords.position >= 1 &&
+        inc.targetCoords.position <= 15
+      ) {
+        processedFleetIds.add(inc.id);
+        const s = summaries.get(inc.targetCoords.position);
+        if (s) {
+          s.hasEnemy = true;
+          s.enemyCount++;
+          s.enemyMissions.add(inc.mission);
+          s.sampleEnemyName = inc.ownerName;
+          if (s.nearestArrivalMs === null || inc.arrivalAt < s.nearestArrivalMs) {
+            s.nearestArrivalMs = inc.arrivalAt;
+          }
+        }
+      }
+    }
+
+    // 2. Frotas que trafegam pelo sistema estelar atual (galaxyFleets)
+    for (const gf of snap.galaxyFleets ?? []) {
+      if (processedFleetIds.has(gf.id)) continue;
+      processedFleetIds.add(gf.id);
+
+      const isOwn = gf.ownerId === playerId;
+
+      if (gf.phase === "outbound") {
+        if (
+          gf.targetCoords.galaxy === gal &&
+          gf.targetCoords.system === sys &&
+          gf.targetCoords.position >= 1 &&
+          gf.targetCoords.position <= 15
+        ) {
+          const s = summaries.get(gf.targetCoords.position);
+          if (s) {
+            if (isOwn) {
+              s.hasOwn = true;
+              s.ownCount++;
+              s.ownMissions.add(gf.mission);
+              s.sampleOwnMission = gf.mission;
+            } else {
+              s.hasEnemy = true;
+              s.enemyCount++;
+              s.enemyMissions.add(gf.mission);
+              s.sampleEnemyName = gf.ownerName;
+            }
+            if (s.nearestArrivalMs === null || gf.arrivalAt < s.nearestArrivalMs) {
+              s.nearestArrivalMs = gf.arrivalAt;
+            }
+          }
+        }
+      } else if (gf.phase === "returning") {
+        if (
+          gf.originCoords.galaxy === gal &&
+          gf.originCoords.system === sys &&
+          gf.originCoords.position >= 1 &&
+          gf.originCoords.position <= 15
+        ) {
+          const s = summaries.get(gf.originCoords.position);
+          if (s) {
+            const destArrival = gf.returnAt ?? gf.arrivalAt;
+            if (isOwn) {
+              s.hasOwn = true;
+              s.ownCount++;
+              s.ownMissions.add(gf.mission);
+              s.sampleOwnMission = gf.mission;
+            } else {
+              s.hasEnemy = true;
+              s.enemyCount++;
+              s.enemyMissions.add(gf.mission);
+              s.sampleEnemyName = gf.ownerName;
+            }
+            if (s.nearestArrivalMs === null || destArrival < s.nearestArrivalMs) {
+              s.nearestArrivalMs = destArrival;
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Frotas próprias adicionais do jogador (ex: voos inter-sistemas que convergem para cá)
+    for (const pf of snap.fleets ?? []) {
+      if (processedFleetIds.has(pf.id)) continue;
+      processedFleetIds.add(pf.id);
+
+      const isOwn = pf.ownerId === playerId;
+      const targetPos = pf.phase === "outbound" ? pf.targetCoords : pf.originCoords;
+      const destArrival = pf.phase === "outbound" ? pf.arrivalAt : (pf.returnAt ?? pf.arrivalAt);
+
+      if (
+        targetPos.galaxy === gal &&
+        targetPos.system === sys &&
+        targetPos.position >= 1 &&
+        targetPos.position <= 15
+      ) {
+        const s = summaries.get(targetPos.position);
+        if (s) {
+          if (isOwn) {
+            s.hasOwn = true;
+            s.ownCount++;
+            s.ownMissions.add(pf.mission);
+            s.sampleOwnMission = pf.mission;
+          } else {
+            s.hasEnemy = true;
+            s.enemyCount++;
+            s.enemyMissions.add(pf.mission);
+          }
+          if (s.nearestArrivalMs === null || destArrival < s.nearestArrivalMs) {
+            s.nearestArrivalMs = destArrival;
+          }
+        }
+      }
+    }
+
+    // 4. Criação dos marcadores 3D acima dos planetas de destino
+    for (let pos = 1; pos <= 15; pos++) {
+      const s = summaries.get(pos);
+      if (!s || (!s.hasOwn && !s.hasEnemy)) continue;
+
+      const kind: "own" | "enemy" | "both" =
+        s.hasOwn && s.hasEnemy ? "both" : s.hasEnemy ? "enemy" : "own";
+
+      const radius = slotOrbitRadius(pos);
+      const angle = slotOrbitAngle(sys, pos);
+      const px = Math.cos(angle) * radius;
+      const pz = Math.sin(angle) * radius;
+
+      const markerGroup = new THREE.Group();
+      markerGroup.position.set(px, 0, pz);
+
+      const primaryColor =
+        kind === "both" ? "#f59e0b" : kind === "enemy" ? "#ef4444" : "#10b981";
+
+      // A) Anel holográfico de radar/alerta sobre o polo superior do planeta
+      const ringGeo = new THREE.RingGeometry(1.65, 2.05, 32);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: primaryColor,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+      });
+      ringMat.userData.ownMaterial = true;
+      const ringMesh = new THREE.Mesh(ringGeo, ringMat);
+      ringMesh.position.y = 2.7;
+      markerGroup.add(ringMesh);
+
+      // B) Cone/ponteiro indicador tático apontando para o planeta
+      const coneGeo = new THREE.ConeGeometry(0.38, 0.9, 4);
+      coneGeo.rotateX(Math.PI);
+      const coneMat = new THREE.MeshBasicMaterial({
+        color: primaryColor,
+        transparent: true,
+        opacity: 0.88,
+      });
+      coneMat.userData.ownMaterial = true;
+      const beaconMesh = new THREE.Mesh(coneGeo, coneMat);
+      beaconMesh.position.y = 3.65;
+      markerGroup.add(beaconMesh);
+
+      // C) Billboard Sprite com badge detalhado (visível de qualquer ângulo de câmera)
+      const spriteTexture = createApproachingFleetBadgeTexture(kind, s);
+      const spriteMat = new THREE.SpriteMaterial({
+        map: spriteTexture,
+        transparent: true,
+        depthWrite: false,
+      });
+      spriteMat.userData.ownMaterial = true;
+      const sprite = new THREE.Sprite(spriteMat);
+      sprite.scale.set(4.4, 4.4, 1.0);
+      sprite.position.y = 5.3;
+      markerGroup.add(sprite);
+
+      // D) Ponto de luz sutil para iluminar a calota superior do planeta
+      const light = new THREE.PointLight(primaryColor, 1.6, 9.0);
+      light.position.y = 4.2;
+      markerGroup.add(light);
+
+      // E) Metadados de interação / tooltip
+      const slot = snap.activeSystem.slots.find((sl) => sl.position === pos);
+      const slotTitle = slot?.planetId
+        ? `${slot.name} ${formatCoords({ galaxy: gal, system: sys, position: pos })}`
+        : `Espaço Livre [${gal}:${sys}:${pos}]`;
+      let slotSub = slot?.planetId
+        ? `${slot.ownerName ?? "Desconhecido"} · ${biomeLabel(slot.biome ?? "terran")}`
+        : "Coordenadas de navegação";
+
+      if (kind === "both") {
+        slotSub += ` · ⚔️ COMBATE: ${s.enemyCount} frota(s) inimiga(s) e ${s.ownCount} própria(s) em aproximação!`;
+      } else if (kind === "enemy") {
+        slotSub += ` · ⚠️ ALERTA: ${s.enemyCount} frota(s) inimiga(s) se aproximando!`;
+      } else {
+        slotSub += ` · 🚀 OPERAÇÃO: ${s.ownCount} frota(s) própria(s) se aproximando!`;
+      }
+
+      const pickData: PickTargetData = {
+        kind: "galaxySlot",
+        position: pos,
+        title: slotTitle,
+        subtitle: slotSub,
+      };
+
+      markerGroup.traverse((obj: THREE.Object3D) => {
+        obj.userData.pickTarget = pickData;
+      });
+
+      this.galaxyMarkerAnimations.push({
+        group: markerGroup,
+        ringMesh,
+        beaconMesh,
+        sprite,
+        baseY: 0,
+        phase: pos * 0.8,
+        kind,
+      });
+
+      this.galaxyMarkersGroup.add(markerGroup);
+    }
+  }
+
+  updateGalaxyApproachingFleetMarkers(snapshot?: OgameClientSnapshot): void {
+    this.drawGalaxyApproachingFleetMarkers(snapshot);
   }
 
   private computeLiveGlobeMetrics(nowMs: number): { fillRatio: number; globeScale: number } {
@@ -1002,9 +1552,12 @@ export class OgameVoxelEngine {
   private updateCameraViewOffset(): void {
     const width = this.mount.clientWidth || window.innerWidth;
     const height = this.mount.clientHeight || window.innerHeight;
-    if (this.viewMode === "planet" && this.cameraMode !== "walk") {
-      const yShift = Math.round(height * (this.dockCollapsed ? 0.025 : 0.1));
-      this.camera.setViewOffset(width, height, 0, yShift, width, height);
+    if (this.viewMode === "planet" && this.cameraMode !== "walk" && !this.hudHidden) {
+      // Align 3D planet center (0,0,0) with the exact orbital widget circumference center below top widgets
+      const arena = getOrbitalArenaGeometry(width, height);
+      const xShift = 0;
+      const yShift = Math.round(height / 2 - arena.cy);
+      this.camera.setViewOffset(width, height, xShift, yShift, width, height);
     } else {
       this.camera.clearViewOffset();
     }
@@ -1013,6 +1566,12 @@ export class OgameVoxelEngine {
   setDockCollapsed(collapsed: boolean): void {
     if (this.dockCollapsed === collapsed) return;
     this.dockCollapsed = collapsed;
+    this.updateCameraViewOffset();
+  }
+
+  setHudHidden(hidden: boolean): void {
+    if (this.hudHidden === hidden) return;
+    this.hudHidden = hidden;
     this.updateCameraViewOffset();
   }
 
@@ -1055,6 +1614,7 @@ export class OgameVoxelEngine {
       this.rebuildGalaxyScene(snapshot);
     } else {
       this.rebuildGalaxyFleets(snapshot);
+      this.drawGalaxyApproachingFleetMarkers(snapshot);
     }
 
     if (this.viewMode === "galaxy") {
@@ -1065,7 +1625,10 @@ export class OgameVoxelEngine {
   private refreshInteractiveRootsForGalaxy(): void {
     this.interactiveRoots = [];
     this.galaxyRoot.traverse((obj: THREE.Object3D) => {
-      if (obj.userData?.pickTarget && obj.parent === this.galaxyRoot) {
+      if (
+        obj.userData?.pickTarget &&
+        (obj.parent === this.galaxyRoot || obj.parent === this.galaxyMarkersGroup)
+      ) {
         this.interactiveRoots.push(obj);
       }
     });
@@ -1092,6 +1655,8 @@ export class OgameVoxelEngine {
     } else {
       this.galaxyRoot.visible = false;
       this.planetRoot.visible = true;
+      this.selectedGalaxyPos = null;
+      this.emitGalaxyOverlay(null);
       this.cameraMode = "orbit";
       this.callbacks.onCameraModeChange("orbit");
       if (this.avatarRig) {
@@ -1207,31 +1772,130 @@ export class OgameVoxelEngine {
     }
   }
 
+  private getDefaultPlanetDistance(): number {
+    const width = this.mount.clientWidth || window.innerWidth || 1280;
+    const height = this.mount.clientHeight || window.innerHeight || 720;
+    const arena = getOrbitalArenaGeometry(width, height);
+    const targetScreenRadius = Math.max(
+      64,
+      Math.min(arena.planetClearRadius * 0.78, Math.min(width, height) * 0.21),
+    );
+    const worldRadius = BASE_GLOBE_RADIUS * Math.max(0.9, this.currentGlobeScale) * 1.15;
+    const halfTan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+    const needed = (worldRadius * (height * 0.5)) / Math.max(24, targetScreenRadius * halfTan);
+    return THREE.MathUtils.clamp(needed, 46, 168);
+  }
+
+  resetDefaultZoom(): void {
+    this.savedPlanetZoomDist = null;
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.removeItem(PLANET_ZOOM_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    this.recenter();
+  }
+
   recenter(): void {
     this.glideTargetLook = new THREE.Vector3(0, 0, 0);
     if (this.viewMode === "planet") {
-      if (this.savedPlanetZoomDist !== null) {
-        this.glideTargetPos = DEFAULT_PLANET_DIR.clone().multiplyScalar(this.savedPlanetZoomDist);
-      } else {
-        this.glideTargetPos = new THREE.Vector3(19, 17, 36).multiplyScalar(
-          Math.max(1, this.currentGlobeScale * 0.96),
-        );
-      }
+      const dist = this.savedPlanetZoomDist ?? this.getDefaultPlanetDistance();
+      this.glideTargetPos = DEFAULT_PLANET_DIR.clone().multiplyScalar(dist);
     } else {
+      this.selectedGalaxyPos = null;
+      this.emitGalaxyOverlay(null);
       this.glideTargetPos = new THREE.Vector3(0, 56, 68);
     }
+  }
+
+  setSelectedGalaxySlot(position: number | null): void {
+    if (position !== null && (position < 1 || position > 15)) {
+      this.selectedGalaxyPos = null;
+    } else {
+      this.selectedGalaxyPos = position;
+    }
+    if (this.selectedGalaxyPos === null) {
+      this.emitGalaxyOverlay(null);
+    }
+  }
+
+  clear3DPreview(): void {
+    if (this.previewGroup) {
+      if (this.previewGroup.parent) {
+        this.previewGroup.parent.remove(this.previewGroup);
+      }
+      disposeGroupTree(this.previewGroup);
+      this.previewGroup = null;
+    }
+    this.previewSpin = false;
+  }
+
+  private createPreviewRing(radius: number, colorHex: string): THREE.Mesh {
+    const geo = new THREE.RingGeometry(radius * 0.84, radius, 40);
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    mat.userData.ownMaterial = true;
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.rotation.x = -Math.PI / 2;
+    return mesh;
   }
 
   focusBuilding(bId: BuildingId): void {
     if (this.viewMode !== "planet") {
       this.setViewMode("planet");
     }
-    const dir = this.buildingAnchors.get(bId);
+    this.clear3DPreview();
+
+    const slot = BUILDING_SPHERICAL_SLOTS[bId];
+    let dir = this.buildingAnchors.get(bId);
+    const isUnbuilt = !dir;
+    if (!dir && slot) {
+      dir = sphericalDir(slot.lat, slot.lon, new THREE.Vector3());
+    }
     if (!dir) return;
+
     if (this.cameraMode !== "orbit") {
       this.setCameraMode("orbit");
       this.callbacks.onCameraModeChange("orbit");
     }
+
+    if (slot) {
+      const preview = new THREE.Group();
+      const ring = this.createPreviewRing(isUnbuilt ? 2.5 : 2.9, isUnbuilt ? "#38bdf8" : "#10b981");
+      ring.position.y = 0.25;
+      preview.add(ring);
+
+      if (isUnbuilt) {
+        const holo = buildCreationGroup(buildBuildingBlueprint(bId, 1), { seed: 940 });
+        holo.scale.setScalar(0.72);
+        holo.traverse((obj: THREE.Object3D) => {
+          const mesh = obj as THREE.Mesh;
+          if (mesh.isMesh && mesh.material && !Array.isArray(mesh.material)) {
+            const mat = mesh.material.clone() as THREE.MeshStandardMaterial;
+            mat.transparent = true;
+            mat.opacity = 0.68;
+            mat.emissive = new THREE.Color("#0ea5e9");
+            mat.emissiveIntensity = 0.35;
+            mat.userData.ownMaterial = true;
+            mesh.material = mat;
+          }
+        });
+        preview.add(holo);
+      }
+
+      this.placeOnGlobe(preview, slot.lat, slot.lon, slot.yaw, -0.3);
+      this.planetScaleGroup.add(preview);
+      this.previewGroup = preview;
+      this.previewSpin = false;
+    }
+
     const r = BASE_GLOBE_RADIUS * this.currentGlobeScale;
     _vec3A.set(0, 1, 0);
     if (Math.abs(dir.y) > 0.92) _vec3A.set(0, 0, 1);
@@ -1245,22 +1909,74 @@ export class OgameVoxelEngine {
       .multiplyScalar(orbitDist);
   }
 
+  focusUnit3D(kind: "ship" | "defense", unitId: ShipId | DefenseId): void {
+    if (this.viewMode !== "planet") {
+      this.setViewMode("planet");
+    }
+    this.clear3DPreview();
+    if (this.cameraMode !== "orbit") {
+      this.setCameraMode("orbit");
+      this.callbacks.onCameraModeChange("orbit");
+    }
+
+    const bp =
+      kind === "ship"
+        ? buildShipBlueprint(unitId as ShipId)
+        : buildDefenseBlueprint(unitId as DefenseId);
+    const showcase = new THREE.Group();
+    const model = buildCreationGroup(bp, { seed: 970 });
+    model.scale.setScalar(kind === "ship" && unitId === "deathstar" ? 1.55 : 2.15);
+    showcase.add(model);
+
+    const ring = this.createPreviewRing(4.2, kind === "ship" ? "#38bdf8" : "#f59e0b");
+    ring.position.y = -1.6;
+    showcase.add(ring);
+
+    const r = BASE_GLOBE_RADIUS * this.currentGlobeScale;
+    const camDir = _vec3A
+      .copy(this.camera.position)
+      .sub(this.controls.target);
+    if (camDir.lengthSq() < 0.01) {
+      camDir.copy(DEFAULT_PLANET_DIR);
+    }
+    camDir.normalize();
+
+    const anchorRadius = r + 5.6;
+    showcase.position.copy(camDir).multiplyScalar(anchorRadius);
+    this.planetRoot.add(showcase);
+    this.previewGroup = showcase;
+    this.previewSpin = true;
+
+    const orbitDist = this.savedPlanetZoomDist ?? Math.max(30, r * 2.55);
+    this.glideTargetLook = showcase.position.clone().multiplyScalar(0.42);
+    this.glideTargetPos = camDir.clone().multiplyScalar(orbitDist);
+  }
+
   focusGalaxySlot(position: number, systemOverride?: number): void {
     if (this.viewMode !== "galaxy") {
       this.setViewMode("galaxy");
     }
     const sys = systemOverride ?? this.currentSnapshot?.activeSystem.system ?? 1;
     if (position < 1 || position > 15) {
+      this.selectedGalaxyPos = null;
+      this.emitGalaxyOverlay(null);
       this.glideTargetLook = new THREE.Vector3(0, 0, 0);
       this.glideTargetPos = new THREE.Vector3(0, 56, 68);
       return;
     }
+    this.selectedGalaxyPos = position;
     const radius = slotOrbitRadius(position);
     const angle = slotOrbitAngle(sys, position);
     const px = Math.cos(angle) * radius;
     const pz = Math.sin(angle) * radius;
-    this.glideTargetLook = new THREE.Vector3(px, 0, pz);
-    this.glideTargetPos = new THREE.Vector3(px * 0.72 + 11, 24, pz * 0.72 + 26);
+    const dirX = Math.cos(angle);
+    const dirZ = Math.sin(angle);
+    this.glideTargetLook = new THREE.Vector3(px, 0.4, pz);
+    this.glideTargetPos = new THREE.Vector3(
+      px + dirX * 16 + 5,
+      13.5,
+      pz + dirZ * 16 + 9,
+    );
   }
 
   private handleResize(): void {
@@ -1346,10 +2062,18 @@ export class OgameVoxelEngine {
     if (e.target !== this.renderer.domElement) return;
 
     const hit = this.pickAtClientPos(e.clientX, e.clientY);
-    if (!hit) return;
+    if (!hit) {
+      if (this.viewMode === "galaxy" && this.selectedGalaxyPos !== null) {
+        this.selectedGalaxyPos = null;
+        this.emitGalaxyOverlay(null);
+        this.callbacks.onSelectGalaxySlot(null);
+      }
+      return;
+    }
     if (hit.kind === "building" && hit.buildingId) {
       this.callbacks.onSelectBuilding(hit.buildingId);
     } else if (hit.kind === "galaxySlot" && typeof hit.position === "number") {
+      this.selectedGalaxyPos = hit.position;
       this.callbacks.onSelectGalaxySlot(hit.position);
     }
   }
@@ -1548,6 +2272,10 @@ export class OgameVoxelEngine {
       if (this.shieldDomeMesh) {
         this.shieldDomeMesh.rotation.y = tSec * 0.06;
       }
+
+      if (this.previewGroup && this.previewSpin) {
+        this.previewGroup.rotation.y = tSec * 0.85;
+      }
     } else if (this.currentSnapshot) {
       // Animate active fleets traveling across Galaxy 3D system
       const elapsedSinceSnapshot = now - this.lastTickMs;
@@ -1588,6 +2316,32 @@ export class OgameVoxelEngine {
         }
       }
       void approxNow;
+
+      for (const anim of this.galaxyMarkerAnimations) {
+        const bob = Math.sin(tSec * 2.8 + anim.phase) * 0.28;
+        anim.group.position.y = anim.baseY + bob;
+
+        if (anim.ringMesh) {
+          anim.ringMesh.rotation.z = tSec * (anim.kind === "enemy" ? 2.5 : 1.2);
+          const pulse =
+            anim.kind === "enemy"
+              ? 1 + Math.sin(tSec * 6 + anim.phase) * 0.2
+              : 1 + Math.sin(tSec * 2.8 + anim.phase) * 0.12;
+          anim.ringMesh.scale.set(pulse, pulse, 1);
+        }
+
+        if (anim.beaconMesh) {
+          anim.beaconMesh.rotation.y = tSec * 1.8;
+        }
+
+        if (anim.sprite) {
+          const spritePulse =
+            anim.kind === "enemy"
+              ? 1 + Math.sin(tSec * 4 + anim.phase) * 0.08
+              : 1 + Math.sin(tSec * 2.4 + anim.phase) * 0.04;
+          anim.sprite.scale.set(4.4 * spritePulse, 4.4 * spritePulse, 1);
+        }
+      }
     }
 
     if (this.cameraMode === "walk" && this.viewMode === "planet") {
@@ -1618,8 +2372,98 @@ export class OgameVoxelEngine {
       this.starField.rotation.y = tSec * 0.004;
     }
 
+    this.camera.updateMatrixWorld();
+    if (this.viewMode === "galaxy" && this.currentSnapshot) {
+      this.updateGalaxyPlanetOverlay(this.currentSnapshot);
+    }
+
     this.renderer.render(this.scene, this.camera);
     this.scheduleNextTick();
+  }
+
+  private emitGalaxyOverlay(target: GalaxyPlanetOverlayTarget | null): void {
+    const key = target
+      ? `${target.position}:${target.reason}:${target.visible ? 1 : 0}:${Math.round(target.screenX / 2)}:${Math.round(target.screenY / 2)}`
+      : "none";
+    if (key === this.lastEmittedOverlayKey) return;
+    this.lastEmittedOverlayKey = key;
+    this.callbacks.onGalaxyPlanetOverlayChange?.(target);
+  }
+
+  private updateGalaxyPlanetOverlay(snapshot: OgameClientSnapshot): void {
+    const sys = snapshot.activeSystem.system;
+    let approachedPos: number | null = null;
+    let bestScore = Infinity;
+
+    for (const slot of snapshot.activeSystem.slots) {
+      if (!slot.planetId && !slot.debris) continue;
+      const radius = slotOrbitRadius(slot.position);
+      const angle = slotOrbitAngle(sys, slot.position);
+      _vec3A.set(Math.cos(angle) * radius, 0, Math.sin(angle) * radius);
+      const camDist = this.camera.position.distanceTo(_vec3A);
+      const targetDist = this.controls.target.distanceTo(_vec3A);
+      if ((camDist < 34 && targetDist < 12) || camDist < 24) {
+        const score = camDist * 0.65 + targetDist * 0.85;
+        if (score < bestScore) {
+          bestScore = score;
+          approachedPos = slot.position;
+        }
+      }
+    }
+
+    let activePos: number | null = null;
+    let reason: "selected" | "proximity" = "selected";
+
+    if (this.selectedGalaxyPos !== null) {
+      if (
+        !this.glideTargetPos &&
+        approachedPos !== null &&
+        approachedPos !== this.selectedGalaxyPos
+      ) {
+        const radius = slotOrbitRadius(approachedPos);
+        const angle = slotOrbitAngle(sys, approachedPos);
+        _vec3A.set(Math.cos(angle) * radius, 0, Math.sin(angle) * radius);
+        const camDist = this.camera.position.distanceTo(_vec3A);
+        const targetDist = this.controls.target.distanceTo(_vec3A);
+        if (camDist < 25 && targetDist < 8.5) {
+          this.selectedGalaxyPos = approachedPos;
+        }
+      }
+      activePos = this.selectedGalaxyPos;
+      reason = "selected";
+    } else if (!this.glideTargetPos && approachedPos !== null) {
+      activePos = approachedPos;
+      reason = "proximity";
+    }
+
+    if (activePos === null) {
+      this.emitGalaxyOverlay(null);
+      return;
+    }
+
+    const radius = slotOrbitRadius(activePos);
+    const angle = slotOrbitAngle(sys, activePos);
+    _vec3B.set(Math.cos(angle) * radius, 0.2, Math.sin(angle) * radius);
+    _vec3B.project(this.camera);
+
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const screenX = rect.left + (_vec3B.x * 0.5 + 0.5) * rect.width;
+    const screenY = rect.top + (-_vec3B.y * 0.5 + 0.5) * rect.height;
+    const visible =
+      _vec3B.z >= -1 &&
+      _vec3B.z <= 1 &&
+      screenX >= rect.left - 80 &&
+      screenX <= rect.right + 80 &&
+      screenY >= rect.top - 80 &&
+      screenY <= rect.bottom + 80;
+
+    this.emitGalaxyOverlay({
+      position: activePos,
+      screenX,
+      screenY,
+      visible,
+      reason,
+    });
   }
 
   dispose(): void {
@@ -1641,6 +2485,7 @@ export class OgameVoxelEngine {
     this.controls.dispose();
     this.clearGroupChildren(this.planetRoot);
     this.clearGroupChildren(this.galaxyRoot);
+    this.clearGroupChildren(this.galaxyMarkersGroup);
     if (this.avatarRig) {
       this.avatarRig.dispose();
       this.avatarRig = null;
